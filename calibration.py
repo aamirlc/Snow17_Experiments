@@ -1,0 +1,180 @@
+""" Calibrating SNOW17 for SNOTEL sites """
+
+import argparse
+import spotpy
+import numpy as np
+import pandas as pd
+import xarray as xr
+from matplotlib import pyplot as plt
+from spotpy.parameter import Uniform
+from spotpy.objectivefunctions import rmse
+from src.snow17 import snow17  
+from src.utils import nse 
+
+# TODO Keep the data in the same directory
+# TODO Calibration and validation set
+# TODO Match the snow17 setup from src with the simulation function
+# FIXME Rewrite the test_run code to take in the params, calculate nse, and show the plot
+# TODO Gapfill all data
+# TODO Plot the change in RMSE vs iterations
+
+class SpotSetup(object):
+
+    """Calibration class"""
+
+    #TODO Try to find better bounds
+
+    scf = Uniform(low=0.1, high=2)
+    mfmax = Uniform(low=0.1, high=1.5)
+    mfmin = Uniform(low=0.01, high=1.0)
+    #uadj = 0.04 set constant
+    nmf = Uniform(low=0.1, high=0.5)
+    tipm = Uniform(low=0.01, high=1.0) # Anderson 2006
+    plwhc = Uniform(low=0.01, high=0.4) # Anderson 2006
+    pxtemp = Uniform(low=0, high=2)
+    #mbase = 1.0 set constant
+    pxtemp1 = Uniform(low=-2, high=1)
+    pxtemp2 = Uniform(low=1, high=2)
+
+    #TODO seed
+    
+    def __init__(self, zarr_path, latitude, elevation, obj_func=None, split_ratio=0.8):
+        
+        self.obj_func = obj_func
+        self.latitude = latitude
+        self.elevation = elevation
+        self.split_ratio = split_ratio
+
+        # Load data
+
+        climatefile = xr.open_zarr(zarr_path).to_dataframe()
+        climatefile = climatefile.dropna().reset_index()
+
+        # Data stores
+
+        self.pr, self.tair, self.date, self.true_obs = [], [], [], []
+        
+        for _, row in climatefile.iterrows():
+            self.date.append(row['datetime'].to_pydatetime())
+            self.pr.append(row['PRCPSA'] * 1000)
+            self.tair.append(row['TAVG'])
+            self.true_obs.append(row['WTEQ'] * 1000)
+
+        data_length = len(self.date)
+        split_index = int(data_length * self.split_ratio)
+
+        self.cal_date = self.date[:split_index]
+        self.cal_pr = self.pr[:split_index]
+        self.cal_tair = self.tair[:split_index]
+        self.cal_true_obs = self.true_obs[:split_index]
+
+        self.val_date = self.date[split_index:]
+        self.val_pr = self.pr[split_index:]
+        self.val_tair = self.tair[split_index:]
+        self.val_true_obs = self.true_obs[split_index:]
+
+
+    def simulation(self, x, validation=False):
+        
+        """Snow 17 simulation run"""
+
+        if validation:
+            date, pr, tair = self.val_date, self.val_pr, self.val_tair
+        else:
+            date, pr, tair = self.cal_date, self.cal_pr, self.cal_tair
+
+        scf, mfmax, mfmin, nmf, tipm, pxtemp, plwhc, pxtemp1, pxtemp2 = x
+        swe, out = snow17(date, pr, tair, lat=self.latitude, elevation=self.elevation, dt=
+                          24, scf=scf, rvs=1,
+                          uadj=0.04, mbase=1, mfmax=mfmax, mfmin=mfmin, tipm=tipm, nmf=nmf,
+                          plwhc=plwhc, pxtemp=pxtemp, pxtemp1=pxtemp1, pxtemp2=pxtemp2)
+
+        return swe[366*2:]
+
+    def evaluation(self, validation=False):
+
+        """ Observations """
+
+        return self.val_true_obs[366*2:] if validation else self.cal_true_obs[366*2:]
+
+    def objectivefunction(self, simulation, evaluation, params=None):
+
+        """ Calculate objective """
+
+        if not self.obj_func:
+            like = rmse(evaluation, simulation)
+        else:
+            like = self.obj_func(evaluation, simulation)
+        return like
+
+def plot_results(sim_cal, obs_cal, sim_val, obs_val, cal_date, val_date, zarr_path):
+    
+    """Create calibration and validation plots."""
+
+    plt.figure(figsize=(10, 6))
+    # Plot Calibration Results
+    plt.plot(cal_date, obs_cal, 'r.', markersize=3, label='Observed (Calibration)')
+    plt.plot(cal_date, sim_cal, color='black', linestyle='solid', label='Simulated (Calibration)')
+    # Plot Validation Results
+    plt.plot(val_date, obs_val, 'g.', markersize=3, label='Observed (Validation)')
+    plt.plot(val_date, sim_val, label='Simulated (Validation)', color='orange', linestyle='solid')
+    # Title and labels
+    plt.title('Calibration and Validation Results')
+    plt.xlabel('Date')
+    plt.ylabel('SWE (mm)')
+    plt.legend(loc='upper right')
+    plt.grid(True)
+    plt.savefig(f'{str(zarr_path)[:-5]}.png') #FIXME fixme???
+
+def main(zarr_path, reps, split_ratio, savefig=False):
+
+    """Calibration run"""
+
+    locations = pd.read_csv('snotel_locations.csv')
+    location_row = locations[locations['paths'] == zarr_path[:-5]]
+    latitude = location_row['latitude'].values[0]
+    elevation = location_row['elevation'].values[0]
+
+    setup = SpotSetup(zarr_path, latitude, elevation, spotpy.objectivefunctions.rmse, split_ratio=split_ratio)
+    sampler = spotpy.algorithms.sceua(setup, dbname='SCEUA', dbformat='csv')                                     
+
+    rep = reps # TODO pass this from the command line as well?? -- did that 
+
+    sampler.sample(rep, ngs=7, kstop=5, peps=0.1, pcento=0.01)
+    results = spotpy.analyser.load_csv_results('SCEUA')
+
+    # optimum parameters
+
+    opt_param = spotpy.analyser.get_best_parameterset(results, maximize=False)
+    np.savetxt('opt_param.csv', opt_param, delimiter=",") #FIXME the name should be station_id.csv
+
+    opt_pars = np.genfromtxt('opt_param.csv', delimiter=',') #FIXME works but feel like a total noob
+    #TODO look into the spotpy source code 
+
+    # test and calculate the nse
+
+    sim_cal = setup.simulation(opt_pars)
+    obs_cal = setup.evaluation(validation=False)
+
+    sim_val = setup.simulation(opt_pars, validation=True) #FIXME opt_param is not a list - look into it
+    obs_val = setup.evaluation(validation=True)
+
+    metric = nse(obs_val, sim_val)
+    cal_metric = nse(obs_cal, sim_cal)
+
+    print(f'\nCalibration NSE: {cal_metric:.4f}\nValidation NSE: {metric:.4f}')
+
+    if savefig:
+        plot_results(sim_cal, obs_cal, sim_val, obs_val, setup.cal_date[366*2:], setup.val_date[366*2:], zarr_path)
+    else: 
+        pass
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description='Run simulations.')
+    parser.add_argument('zarr_path', type=str, help='Path to the Zarr file.') #TODO nargs
+    parser.add_argument('--reps', type=int, default=5000, help='Number of repetitions of the calibration algorithm.')
+    parser.add_argument('--split_ratio', type=float, default=0.8, help='Train test split ratio (default=0.8).')
+    parser.add_argument('--savefig', type=bool, default=False, help='Flag to save plots.')
+
+    args = parser.parse_args()
+    main(args.zarr_path, args.reps, args.split_ratio, args.savefig)
