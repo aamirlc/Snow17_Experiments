@@ -118,13 +118,6 @@ fields=[word for word in best_model_run.dtype.names if word.startswith('sim')]
 best_simulation = list(best_model_run[fields])
 # -
 
-fig= plt.figure(figsize=(16,9))
-ax = plt.subplot(1,1,1)
-ax.plot(best_simulation,color='black',linestyle='solid', label='Simulation')
-ax.plot(spot_setup.evaluation(),'r.',markersize=3, label='Observation')
-plt.xlabel('Number of Observation Points')
-plt.ylabel ('SWE (m)')
-plt.legend(loc='upper right')
-#fig.savefig('SCEUA_best_modelrun.png',dpi=300)
+plt.plot(results['like1'][500:])
 
 

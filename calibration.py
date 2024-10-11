@@ -11,16 +11,17 @@ from spotpy.objectivefunctions import rmse
 from src.snow17 import snow17  
 from src.utils import nse 
 
-# TODO Keep the data in the same directory
-# TODO Calibration and validation set
-# TODO Match the snow17 setup from src with the simulation function
-# FIXME Rewrite the test_run code to take in the params, calculate nse, and show the plot
-# TODO Gapfill all data
-# TODO Plot the change in RMSE vs iterations
+
+# TODO Gapfill all data -- done sort of 
+# TODO gitignore manage
+# TODO Plot the change in RMSE vs iterations -- not needed 
+# TODO keep the calibration.py inside the src and write a simple script to run the calibration script or
+# TODO keep the calibration class in a separate file inside src, and do the instantiation of the object outside in a separate script
+
 
 class SpotSetup(object):
 
-    """Calibration class"""
+    """Calibration setup class"""
 
     #TODO Try to find better bounds
 
@@ -35,8 +36,6 @@ class SpotSetup(object):
     #mbase = 1.0 set constant
     pxtemp1 = Uniform(low=-2, high=1)
     pxtemp2 = Uniform(low=1, high=2)
-
-    #TODO seed
     
     def __init__(self, zarr_path, latitude, elevation, obj_func=None, split_ratio=0.8):
         
@@ -113,32 +112,32 @@ def plot_results(sim_cal, obs_cal, sim_val, obs_val, cal_date, val_date, zarr_pa
 
     plt.figure(figsize=(10, 6))
     # Plot Calibration Results
-    plt.plot(cal_date, obs_cal, 'r.', markersize=3, label='Observed (Calibration)')
-    plt.plot(cal_date, sim_cal, color='black', linestyle='solid', label='Simulated (Calibration)')
-    # Plot Validation Results
-    plt.plot(val_date, obs_val, 'g.', markersize=3, label='Observed (Validation)')
-    plt.plot(val_date, sim_val, label='Simulated (Validation)', color='orange', linestyle='solid')
+    plt.plot(cal_date, obs_cal, 'r.', markersize=3, label='Observed')
+    plt.plot(cal_date, sim_cal, color='black', linestyle='solid', label='Simulated')
+    # Plot Validation Results # TODO validation plot in a different color works but make it nicer
+    #plt.plot(val_date, obs_val, 'g.', markersize=3, label='Observed (Test)')
+    #plt.plot(val_date, sim_val, label='Simulated (Test)', color='orange', linestyle='solid')
     # Title and labels
-    plt.title('Calibration and Validation Results')
+    plt.title('Calibration Results - Beaver Reservoir Oregon') #FIXME use a csv to get the names automatically
     plt.xlabel('Date')
     plt.ylabel('SWE (mm)')
     plt.legend(loc='upper right')
     plt.grid(True)
-    plt.savefig(f'{str(zarr_path)[:-5]}.png') #FIXME fixme???
+    plt.savefig(f'plots/{str(zarr_path)[5:-5]}.png') #FIXME fixme???
 
 def main(zarr_path, reps, split_ratio, savefig=False):
 
     """Calibration run"""
 
     locations = pd.read_csv('snotel_locations.csv')
-    location_row = locations[locations['paths'] == zarr_path[:-5]]
+    location_row = locations[locations['paths'] == zarr_path[5:-5]]
     latitude = location_row['latitude'].values[0]
     elevation = location_row['elevation'].values[0]
 
     setup = SpotSetup(zarr_path, latitude, elevation, spotpy.objectivefunctions.rmse, split_ratio=split_ratio)
-    sampler = spotpy.algorithms.sceua(setup, dbname='SCEUA', dbformat='csv')                                     
+    sampler = spotpy.algorithms.sceua(setup, dbname='SCEUA', dbformat='csv', save_sim=False)     #TODO fix database name                               
 
-    rep = reps # TODO pass this from the command line as well?? -- did that 
+    rep = reps
 
     sampler.sample(rep, ngs=7, kstop=5, peps=0.1, pcento=0.01)
     results = spotpy.analyser.load_csv_results('SCEUA')
@@ -146,9 +145,9 @@ def main(zarr_path, reps, split_ratio, savefig=False):
     # optimum parameters
 
     opt_param = spotpy.analyser.get_best_parameterset(results, maximize=False)
-    np.savetxt('opt_param.csv', opt_param, delimiter=",") #FIXME the name should be station_id.csv
+    np.savetxt(f'opt_params/{str(zarr_path)[5:-5]}.csv', opt_param, delimiter=",") #FIXME the name should be station_id.csv
 
-    opt_pars = np.genfromtxt('opt_param.csv', delimiter=',') #FIXME works but feel like a total noob
+    opt_pars = np.genfromtxt(f'opt_params/{str(zarr_path)[5:-5]}.csv', delimiter=',') #FIXME works but feel like a total noob
     #TODO look into the spotpy source code 
 
     # test and calculate the nse
@@ -174,7 +173,7 @@ if __name__ == "__main__":
     parser.add_argument('zarr_path', type=str, help='Path to the Zarr file.') #TODO nargs
     parser.add_argument('--reps', type=int, default=5000, help='Number of repetitions of the calibration algorithm.')
     parser.add_argument('--split_ratio', type=float, default=0.8, help='Train test split ratio (default=0.8).')
-    parser.add_argument('--savefig', type=bool, default=False, help='Flag to save plots.')
+    parser.add_argument('--savefig', type=bool, default=False, help='Save plots.')
 
     args = parser.parse_args()
     main(args.zarr_path, args.reps, args.split_ratio, args.savefig)
