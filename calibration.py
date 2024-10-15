@@ -135,27 +135,26 @@ def main(zarr_path, reps, split_ratio, savefig=False):
     elevation = location_row['elevation'].values[0]
 
     setup = SpotSetup(zarr_path, latitude, elevation, spotpy.objectivefunctions.rmse, split_ratio=split_ratio)
-    sampler = spotpy.algorithms.sceua(setup, dbname='SCEUA', dbformat='csv', save_sim=False)     #TODO fix database name                               
+    sampler = spotpy.algorithms.sceua(setup, dbname=f'SCEUA_{zarr_path[5:-5]}', dbformat='csv', save_sim=False)     #TODO fix database name                               
 
     rep = reps
 
     sampler.sample(rep, ngs=7, kstop=5, peps=0.1, pcento=0.01)
-    results = spotpy.analyser.load_csv_results('SCEUA')
+    results = spotpy.analyser.load_csv_results(f'SCEUA_{zarr_path[5:-5]}')
 
     # optimum parameters
 
     opt_param = spotpy.analyser.get_best_parameterset(results, maximize=False)
-    np.savetxt(f'opt_params/{str(zarr_path)[5:-5]}.csv', opt_param, delimiter=",") #FIXME the name should be station_id.csv
+    np.savetxt(f'opt_params/{str(zarr_path)[5:-5]}.csv', opt_param, delimiter=",") 
 
-    opt_pars = np.genfromtxt(f'opt_params/{str(zarr_path)[5:-5]}.csv', delimiter=',') #FIXME works but feel like a total noob
-    #TODO look into the spotpy source code 
+    opt_pars = np.genfromtxt(f'opt_params/{str(zarr_path)[5:-5]}.csv', delimiter=',') 
 
     # test and calculate the nse
 
     sim_cal = setup.simulation(opt_pars)
     obs_cal = setup.evaluation(validation=False)
 
-    sim_val = setup.simulation(opt_pars, validation=True) #FIXME opt_param is not a list - look into it
+    sim_val = setup.simulation(opt_pars, validation=True) 
     obs_val = setup.evaluation(validation=True)
 
     metric = nse(obs_val, sim_val)
@@ -168,9 +167,9 @@ def main(zarr_path, reps, split_ratio, savefig=False):
     else: 
         pass
 
-if __name__ == "__main__":
+if __name__ == "__main__": #FIXME savefig argument
     parser = argparse.ArgumentParser(description='Run simulations.')
-    parser.add_argument('zarr_path', type=str, help='Path to the Zarr file.') #TODO nargs
+    parser.add_argument('zarr_path', type=str, help='Path to the Zarr file.')
     parser.add_argument('--reps', type=int, default=5000, help='Number of repetitions of the calibration algorithm.')
     parser.add_argument('--split_ratio', type=float, default=0.8, help='Train test split ratio (default=0.8).')
     parser.add_argument('--savefig', type=bool, default=False, help='Save plots.')
