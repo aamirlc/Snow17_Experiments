@@ -12,7 +12,7 @@ from src.snow17 import snow17
 from src.utils import nse 
 
 
-# TODO Gapfill all data -- done sort of 
+# TODO Gapfill all data -- done 
 # TODO gitignore manage
 # TODO Plot the change in RMSE vs iterations -- not needed 
 # TODO keep the calibration.py inside the src and write a simple script to run the calibration script or
