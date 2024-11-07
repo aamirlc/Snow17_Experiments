@@ -177,7 +177,7 @@ def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0, rvs=1,
             t_snow_new = t_air_mean
             # delta_hd_snow = change in the heat deficit due to snowfall (mm)
             delta_hd_snow = - (t_snow_new * pn) / (80 / 0.5)
-            t_rain = pxtemp
+            t_rain = 0.0 # FIXED THE BUG ON THIS LINE (WAS SET TO PXTEMP INITIALLY INSTEAD OF 0.0)
         else:
             t_snow_new = 0.0
             delta_hd_snow = 0.0
