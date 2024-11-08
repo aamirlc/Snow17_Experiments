@@ -136,12 +136,12 @@ def main(zarr_path, reps, split_ratio, savefig=False):
     elevation = location_row['elevation'].values[0]
 
     setup = SpotSetup(zarr_path, latitude, elevation, spotpy.objectivefunctions.rmse, split_ratio=split_ratio)
-    sampler = spotpy.algorithms.sceua(setup, dbname=f'SCEUA_{zarr_path[5:-5]}', dbformat='csv', save_sim=False)     #TODO fix database name                               
+    sampler = spotpy.algorithms.sceua(setup, dbname=f'model_runs/SCEUA_{zarr_path[5:-5]}', dbformat='csv', save_sim=False)     #TODO fix database name                               
 
     rep = reps
 
     sampler.sample(rep, ngs=7, kstop=5, peps=0.1, pcento=0.01)
-    results = spotpy.analyser.load_csv_results(f'SCEUA_{zarr_path[5:-5]}')
+    results = spotpy.analyser.load_csv_results(f'model_runs/SCEUA_{zarr_path[5:-5]}')
 
     # optimum parameters
 

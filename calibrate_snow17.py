@@ -82,7 +82,6 @@ class spot_setup(object):
             like = self.obj_func(evaluation, simulation)
         return like
 
-
 # +
 spot_setup = spot_setup(spotpy.objectivefunctions.rmse)
 sampler=spotpy.algorithms.sceua(spot_setup, dbname='SCEUA', dbformat='csv')
