@@ -4,7 +4,7 @@ import numpy as np
 
 def nse(observations, simulation):
 
-    """Calulate the NSE metric"""
+    """Calulate NSE"""
 
     numerator = np.sum((observations - simulation) ** 2)
     denominator = np.sum((observations - np.mean(simulation)) ** 2)

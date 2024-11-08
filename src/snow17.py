@@ -19,9 +19,9 @@ Written by Joe Hamman April, 2013
 from __future__ import print_function, division
 import numpy as np
 
-def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0, rvs=1,
+def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0,
            uadj=0.04, mbase=1.0, mfmax=1.05, mfmin=0.6, tipm=0.1, nmf=0.15,
-           plwhc=0.04, pxtemp=1.0, pxtemp1=-1.0, pxtemp2=3.0):
+           plwhc=0.04, pxtemp1=-1.0, pxtemp2=3.0):
     """
     Snow-17 accumulation and ablation model. This version of Snow-17 is
     intended for use at a point location.
@@ -141,24 +141,12 @@ def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0, rvs=1,
         precip = prec[i]
 
         # Divide rain and snow
-        if rvs == 0:
-            if t_air_mean <= pxtemp:
-                # then the air temperature is cold enough for snow to occur
-                fracsnow = 1.0
-            else:
-                # then the air temperature is warm enough for rain
-                fracsnow = 0.0
-        elif rvs == 1:
-            if t_air_mean <= pxtemp1:
-                fracsnow = 1.0
-            elif t_air_mean >= pxtemp2:
-                fracsnow = 0.0
-            else:
-                fracsnow = np.interp(t_air_mean, transitionx, transitiony)
-        elif rvs == 2:
+        if t_air_mean <= pxtemp1:
             fracsnow = 1.0
+        elif t_air_mean >= pxtemp2:
+            fracsnow = 0.0
         else:
-            raise ValueError('Invalid rain vs snow option')
+            fracsnow = np.interp(t_air_mean, transitionx, transitiony)
 
         fracrain = 1.0 - fracsnow
 
@@ -177,7 +165,7 @@ def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0, rvs=1,
             t_snow_new = t_air_mean
             # delta_hd_snow = change in the heat deficit due to snowfall (mm)
             delta_hd_snow = - (t_snow_new * pn) / (80 / 0.5)
-            t_rain = pxtemp
+            t_rain = 0.0  # was initially set to pxtemp which made no sense for rvs = 1 and rvs = 2
         else:
             t_snow_new = 0.0
             delta_hd_snow = 0.0
@@ -248,18 +236,18 @@ def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0, rvs=1,
 
         # Snow cover is ripe when both (deficit=0) & (w_q = w_qx)
         if w_i > 0.0:
-            if (qw + w_q) > ((deficit * (1 + plwhc)) + w_qx):
+            # initially it was (qw + w_q) changed it to qw (think i've fixed it)
+            if qw > ((deficit * (1 + plwhc)) + w_qx):
                 # THEN the snow is RIPE
                 # Excess liquid water (mm)
                 e = qw + w_q - w_qx - (deficit * (1 + plwhc))
                 # fills liquid water capacity
-                w_q = w_i               # w_i increases because water refreezes as heat deficit is
+                w_q = w_qx              # w_i increases because water refreezes as heat deficit is
                 # decreased
                 w_i = w_i + deficit
                 deficit = 0.0
-            # initially qw >= deficit
-            # fixed the line below the elif (think I've fixed it)
-            elif ((w_q + qw) >= deficit) and ((qw + w_q) <= ((deficit * (1 + plwhc)) + w_qx)):
+            # fixed this too!!
+            elif qw >= deficit and (qw <= ((deficit * (1 + plwhc)) + w_qx)):
                 # THEN the snow is NOT yet ripe, but ice is being melted
                 e = 0.0
                 w_q = w_q + qw - deficit
