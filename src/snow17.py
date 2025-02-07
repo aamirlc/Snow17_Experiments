@@ -13,8 +13,6 @@ Primary Citations:
  2.  Anderson, E. A. (1976), A point energy and mass balance model of a snow
  cover, NOAA Tech. Rep. 19, 150 pp., U.S. Dep. of Commer., Silver Spring, Md.
 
-
-Written by Joe Hamman April, 2013
 """
 from __future__ import print_function, division
 import numpy as np
