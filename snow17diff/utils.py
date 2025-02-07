@@ -1,6 +1,17 @@
 import torch
 from datetime import datetime, timedelta
 
+limits = {
+    'uadj': (0, 0.3),
+    'mfmax': (0, 2.0),
+    'mfmin': (0, 0.5),
+    'tipm': (0.1, 1.0),
+    'nmf': (0, 0.7),
+    'plwhc': (0, 0.5),
+    'pxtemp1': (-2, 0),
+    'pxtemp2': (0, 2),
+}
+
 def get_julian_day(timestamps_ns):
     """
     Returns julian day from nanosecond timestamps with the shape (batch, seq).
@@ -21,3 +32,17 @@ def get_julian_day(timestamps_ns):
             julian_days[i, j] = date.timetuple().tm_yday
 
     return julian_days
+
+
+def param_scaler(x, limits):
+    """
+    x is a tensor of shape (batch, 8)
+    limits is a dictionary containing the limits for each parameter as a tuple
+
+    output is a tensor of the same shape as x using sigmoid to scale the values
+    """
+
+    for i, (param, (lower, upper)) in enumerate(limits.items()):
+        x[:, i] = torch.sigmoid(x[:, i]) * (upper - lower) + lower
+
+    return x
