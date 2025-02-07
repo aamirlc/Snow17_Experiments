@@ -12,7 +12,8 @@ from src.snow17 import snow17
 from src.utils import nse 
 
 
-# TODO Gapfill all data -- done 
+# TODO Gapfill all data -- done sort of 
+# TODO remove all the unnecessary parameters from src/snow17.py
 # TODO gitignore manage
 # TODO Plot the change in RMSE vs iterations -- not needed 
 # TODO keep the calibration.py inside the src and write a simple script to run the calibration script or
@@ -32,7 +33,7 @@ class SpotSetup(object):
     nmf = Uniform(low=0.1, high=0.5)
     tipm = Uniform(low=0.01, high=1.0) # Anderson 2006
     plwhc = Uniform(low=0.01, high=0.4) # Anderson 2006
-    pxtemp = Uniform(low=0, high=2)
+    # pxtemp = Uniform(low=0, high=2) this thing is not needed
     #mbase = 1.0 set constant
     pxtemp1 = Uniform(low=-2, high=1)
     pxtemp2 = Uniform(low=1, high=2)
@@ -82,11 +83,11 @@ class SpotSetup(object):
         else:
             date, pr, tair = self.cal_date, self.cal_pr, self.cal_tair
 
-        scf, mfmax, mfmin, nmf, tipm, pxtemp, plwhc, pxtemp1, pxtemp2 = x
+        scf, mfmax, mfmin, nmf, tipm, plwhc, pxtemp1, pxtemp2 = x
         swe, out = snow17(date, pr, tair, lat=self.latitude, elevation=self.elevation, dt=
-                          24, scf=scf, rvs=1,
+                          24, scf=scf,
                           uadj=0.04, mbase=1, mfmax=mfmax, mfmin=mfmin, tipm=tipm, nmf=nmf,
-                          plwhc=plwhc, pxtemp=pxtemp, pxtemp1=pxtemp1, pxtemp2=pxtemp2)
+                          plwhc=plwhc, pxtemp1=pxtemp1, pxtemp2=pxtemp2)
 
         return swe[366*2:]
 
@@ -173,6 +174,9 @@ if __name__ == "__main__": #FIXME savefig argument
     parser.add_argument('--reps', type=int, default=5000, help='Number of repetitions of the calibration algorithm.')
     parser.add_argument('--split_ratio', type=float, default=0.8, help='Train test split ratio (default=0.8).')
     parser.add_argument('--savefig', type=bool, default=False, help='Save plots.')
+    
 
     args = parser.parse_args()
     main(args.zarr_path, args.reps, args.split_ratio, args.savefig)
+
+
