@@ -1,4 +1,5 @@
 import numpy as np
+from tqdm import tqdm
 
 import torch
 from torch import nn
@@ -7,11 +8,20 @@ from torch.nn import functional as F
 from utils import get_julian_day
 
 
-def train(model, optimizer, dataloader, snow_model, parameter_limits, device='cuda'):
+def train(model, 
+          optimizer, 
+          dataloader, 
+          snow_model, 
+          parameter_limits, 
+          device='cuda'):
+
+    """Training of an epoch."""
 
     model.train()
     criterion = nn.MSELoss()
     loss_avg = 0.0
+
+    pbar = tqdm(total=len(dataloader), desc="Training", unit="batch")
 
     for i, (x, y, stations, d, oi, oo, statics) in enumerate(dataloader): # current plan: pass the statics along with the basin ids in the dataset class
             
@@ -47,24 +57,37 @@ def train(model, optimizer, dataloader, snow_model, parameter_limits, device='cu
         y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
                                  mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device)
         
-        loss = F.mse_loss(oo, y_pred[:, -1].unsqueeze(1)) # 30 days
+        loss = F.mse_loss(oo, y_pred[:, -15:]) # 30 days
 
         loss.backward()
         optimizer.step()
 
         loss_avg += loss.item()
 
+        pbar.update(1)
+        pbar.set_postfix(loss=loss.item())
+
     return loss_avg / len(dataloader)
 
-def evaluate(model, optimizer, dataloader, snow_model, parameter_limits, device='cuda'):
+def evaluate(model, 
+             optimizer, 
+             dataloader, 
+             snow_model, 
+             parameter_limits, 
+             device='cuda'):
+    
+    """Validation of an epoch."""
+
     model.eval()
     criterion = nn.MSELoss()
     loss_avg = 0.0
 
     obs, preds = [], [] 
 
+    pbar = tqdm(total=len(dataloader), desc="Evaluation", unit="batch")
+
     with torch.no_grad():
-        for x, y, stations, d, oi, oo, statics in dataloader:
+        for i, (x, y, stations, d, oi, oo, statics) in enumerate(dataloader):
             x, y = x.to(device), y.to(device).double()
             oi, oo = oi.to(device), oo.to(device).double()
             statics, stations = statics.to(device), stations.to(device)
@@ -98,12 +121,15 @@ def evaluate(model, optimizer, dataloader, snow_model, parameter_limits, device=
             y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
                                  mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device)
 
-            loss = F.mse_loss(oo, y_pred[:, -1].unsqueeze(1))
+            loss = F.mse_loss(oo, y_pred[:, -15:]) # 30 days
 
             loss_avg += loss.item()
 
             obs.append(oo.cpu().numpy())
-            preds.append(y_pred[:, -1].unsqueeze(1).cpu().numpy()) # 30 days
+            preds.append(y_pred[:, -15:].cpu().numpy()) # 30 days
+
+            pbar.update(1)
+            pbar.set_postfix(loss=loss.item())
 
     obs = np.concatenate(obs, axis=0)
     preds = np.concatenate(preds, axis=0)
@@ -111,14 +137,26 @@ def evaluate(model, optimizer, dataloader, snow_model, parameter_limits, device=
     return loss_avg / len(dataloader), obs, preds
 
 
-def train_and_evaluate(model, optimizer, train_loader, val_loader, snow_model, lim, save_path='./', num_epochs=10, device='cuda'):
+def train_and_evaluate(model, 
+                       optimizer, 
+                       train_loader, 
+                       val_loader, 
+                       snow_model, 
+                       lim, 
+                       save_path='../experiment_states', 
+                       experiment_name='dummy_name', 
+                       num_epochs=10, 
+                       device='cuda'):
+    
+    """Training and evaluation loop."""
 
     history = {'train_loss': [], 'val_loss': []}
     best_val_loss = float('inf')  # initialize loss to infinity
-    best_model_path = f"{save_path}/best_model.pth"
+    best_model_path = f"{save_path}/{experiment_name}.pth"
 
     for epoch in range(num_epochs):
         # Training and eval
+
         train_loss = train(model, optimizer, train_loader, snow_model, lim)
         val_loss, _, _ = evaluate(model, optimizer, val_loader, snow_model, lim)
 

@@ -51,38 +51,65 @@ train_basins = stations['paths'].to_list()
 
 # filter train basins to only include those existing in the folder with the data
 
-train_basins = [basin for basin in train_basins if os.path.exists(f'./{basin}.zarr')]
+train_basins = [basin for basin in train_basins if os.path.exists(f'../data/{basin}.zarr')]
 
 # count the number of basins with 'AK' in the name, and exclude ALASKA basins
 
 train_basins = [basin for basin in train_basins if 'AK' not in basin]
 
-basins = [basin for basin in train_basins[:2]] #TODO do better
+idx = 105 #TODO do better
+basins = [basin for basin in train_basins[idx:idx+100]] #TODO do better
 
 sequence_length = 365
 batch_size = 1024
 hidden_size = 64
-epochs = 20
+epochs = 60
 learning_rate = 0.001
 
-ds_train = SnotelDataset(basins=basins, seq_length=sequence_length, period='train', metadata=STATION_METADATA)
-train_loader = DataLoader(ds_train, batch_size=batch_size, num_workers=10, pin_memory=True, shuffle=True)
+ds_train = SnotelDataset(basins=basins, 
+                         seq_length=sequence_length, 
+                         period='train', 
+                         metadata=STATION_METADATA)
+train_loader = DataLoader(ds_train, 
+                          batch_size=batch_size, 
+                          num_workers=10, 
+                          pin_memory=True, 
+                          shuffle=True)
 
-ds_val = SnotelDataset(basins=basins, seq_length=sequence_length, period='val',
-                       means=ds_train.get_means(), stds=ds_train.get_stds(), metadata=STATION_METADATA)
-val_loader = DataLoader(ds_val, batch_size=2048, num_workers=10, pin_memory=True, shuffle=False)
+ds_val = SnotelDataset(basins=basins, 
+                       seq_length=sequence_length, 
+                       period='val',
+                       means=ds_train.get_means(), 
+                       stds=ds_train.get_stds(), 
+                       metadata=STATION_METADATA)
+val_loader = DataLoader(ds_val, 
+                        batch_size=2048, 
+                        num_workers=10, 
+                        pin_memory=True, 
+                        shuffle=False)
 
 # Snow model setup
 # components of the hybrid model 
 
-model = ParameterLSTM(input_size=ds_train.x.shape[-1], hidden_size=hidden_size, output_size=8).to('cuda') # outputs 8 parameters
+model = ParameterLSTM(input_size=ds_train.x.shape[-1], 
+                      hidden_size=hidden_size, 
+                      output_size=8).to('cuda') # outputs 8 parameters
 
 snow_component = SNOW17Diff().forward
-snow_17 = torch.vmap(snow_component, in_dims=(0, 0, 0, None, None, None, None, 0, None, 0, 0, 0, 0, 0, 0, 0)) # the snow model outputs the snow water equivalent
+snow_17 = torch.vmap(snow_component, 
+                     in_dims=(0, 0, 0, None, None, None, None, 0, None, 0, 0, 0, 0, 0, 0, 0)) # the snow model outputs the snow water equivalent
 
 optimizer = Adam(model.parameters(), lr=learning_rate) 
 
 # training 
 
-losses = train_and_evaluate(model, optimizer, train_loader, val_loader, snow_17, limits, num_epochs=epochs, device=device)
+losses = train_and_evaluate(model, 
+                            optimizer, 
+                            train_loader, 
+                            val_loader, 
+                            snow_17, 
+                            limits, 
+                            experiment_name=f'basins_{idx}_to_{idx+100}_{batch_size}_{hidden_size}_{learning_rate}', 
+                            num_epochs=epochs, 
+                            device=device)
 

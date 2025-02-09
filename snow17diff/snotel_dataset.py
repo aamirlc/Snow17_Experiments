@@ -16,7 +16,7 @@ def load_forcing(path):
     df.PRCPSA = df.PRCPSA * 1000
     return df
 
-def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=1, pred_length=1):
+def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=10, pred_length=15):
 
     num_samples, num_features = x.shape
 
@@ -68,7 +68,7 @@ def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=1, pred_leng
 
 class SnotelDataset(Dataset):
     """Snotel dataset for training LSTM model."""
-    def __init__(self, basins, seq_length=365, period='train', train_ratio=0.7, val_ratio=0.15,
+    def __init__(self, basins, path='../data', seq_length=365, period='train', train_ratio=0.7, val_ratio=0.15,
                  dates=None, means=None, stds=None, metadata=None):
     
         """
@@ -82,6 +82,7 @@ class SnotelDataset(Dataset):
         """
 
         self.basins = basins
+        self.path = path
         self.seq_length = seq_length
         self.period = period
         self.dates = dates
@@ -115,7 +116,7 @@ class SnotelDataset(Dataset):
 
         for station_id, basin in enumerate(self.basins):
             # Load data for each basin
-            file_path = os.path.join(f'{basin}.zarr') # TODO MANAGE THE PATHS
+            file_path = os.path.join(f'{self.path}/{basin}.zarr') # TODO MANAGE THE PATHS
             df = load_forcing(file_path)
 
             if self.metadata and basin in self.metadata:
