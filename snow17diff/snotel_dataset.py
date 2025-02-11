@@ -16,7 +16,7 @@ def load_forcing(path):
     df.PRCPSA = df.PRCPSA * 1000
     return df
 
-def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=10, pred_length=15):
+def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=2, pred_length=15):
 
     num_samples, num_features = x.shape
 

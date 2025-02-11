@@ -1,5 +1,6 @@
 import torch
 from datetime import datetime, timedelta
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error, r2_score
 
 limits = {
     'uadj': (0, 0.3),
@@ -46,3 +47,15 @@ def param_scaler(x, limits):
         x[:, i] = torch.sigmoid(x[:, i]) * (upper - lower) + lower
 
     return x
+
+def compute_metrics(y, y_pred):
+    """
+    Computes meterics for model evaluation.
+    """
+    rmse = root_mean_squared_error(y, y_pred)
+    mae = mean_absolute_error(y, y_pred)
+    nse = r2_score(y, y_pred)
+
+    return {'RMSE': rmse, 
+            'MAE': mae, 
+            'NSE': nse}
