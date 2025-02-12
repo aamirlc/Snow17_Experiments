@@ -17,9 +17,6 @@ from train_eval import evaluate
 
 from lstm import ParameterLSTM
 
-
-
-
 limits = {
     'uadj': (0, 0.3),
     'mfmax': (0, 2.0),
@@ -68,7 +65,6 @@ ds_train = SnotelDataset(basins=basins_used_in_training,
                           seq_length=sequence_length,
                           period='train',
                           metadata=STATION_METADATA)
-
 
 # load the best model state from the experiment_states folder
 
