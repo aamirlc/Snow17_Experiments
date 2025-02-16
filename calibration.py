@@ -34,7 +34,7 @@ class SpotSetup(object):
     tipm = Uniform(low=0.01, high=1.0) # Anderson 2006
     plwhc = Uniform(low=0.01, high=0.4) # Anderson 2006
     # pxtemp = Uniform(low=0, high=2) this thing is not needed
-    #mbase = 1.0 set constant
+    #mbase = 1.0 set constant # this was done afterwards (for the hybrid models only) - need to fix that
     pxtemp1 = Uniform(low=-2, high=1)
     pxtemp2 = Uniform(low=1, high=2)
     
