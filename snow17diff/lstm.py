@@ -9,4 +9,4 @@ class ParameterLSTM(nn.Module):
 
     def forward(self, x):
         o, (h, c) = self.lstm(x)
-        return self.fc(o) # shape is (batch, sequence_length, output_size) 
+        return self.fc(o)

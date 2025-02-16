@@ -16,7 +16,7 @@ def load_forcing(path):
     df.PRCPSA = df.PRCPSA * 1000
     return df
 
-def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=2, pred_length=15):
+def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=5, pred_length=15):
 
     num_samples, num_features = x.shape
 
@@ -68,7 +68,8 @@ def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=2, pred_leng
 
 class SnotelDataset(Dataset):
     """Snotel dataset for training LSTM model."""
-    def __init__(self, basins, path='../data', seq_length=365, period='train', train_ratio=0.7, val_ratio=0.15,
+    def __init__(self, basins, path='../data', seq_length=365, period='train', stride=5, pred_length=15,
+                 train_ratio=0.7, val_ratio=0.15,
                  dates=None, means=None, stds=None, metadata=None):
     
         """
@@ -86,6 +87,8 @@ class SnotelDataset(Dataset):
         self.seq_length = seq_length
         self.period = period
         self.dates = dates
+        self.stride = stride
+        self.pred_length = pred_length
 
         self.train_ratio = train_ratio
         self.val_ratio = val_ratio
@@ -162,7 +165,8 @@ class SnotelDataset(Dataset):
                 self.seq_length, 
                 np.array([df_split.index.values]).T,
                 np.array([df_split.PRCPSA.values, df_split.TAVG.values]).T,
-                np.array([df_split.WTEQ.values]).T
+                np.array([df_split.WTEQ.values]).T, self.stride,
+                self.pred_length
             )
 
             # Station IDs

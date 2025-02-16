@@ -25,13 +25,13 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 limits = {
     'uadj': (0, 0.3),
-    'mfmax': (0, 2.0),
-    'mfmin': (0, 0.5),
+    'mfmax': (0, 3.0),
+    'mfmin': (-1.0, 0.5),
     'tipm': (0.1, 1.0),
     'nmf': (0, 0.7),
     'plwhc': (0, 0.5),
-    'pxtemp1': (-2, 0),
-    'pxtemp2': (0, 2),
+    'pxtemp1': (-3, 0),
+    'pxtemp2': (0, 3),
 }
 
 # Metadata
@@ -57,18 +57,19 @@ train_basins = [basin for basin in train_basins if os.path.exists(f'../data/{bas
 
 train_basins = [basin for basin in train_basins if 'AK' not in basin]
 
-idx = 105 #TODO do better
-basins = [basin for basin in train_basins[idx:idx+100]] #TODO do better
+idx = 0 #TODO do better
+basins = [basin for basin in train_basins[idx:idx+200]] #TODO do better
 
 sequence_length = 365
 batch_size = 1024
 hidden_size = 64
-epochs = 60
+epochs = 20
 learning_rate = 0.001
 
 ds_train = SnotelDataset(basins=basins, 
                          seq_length=sequence_length, 
-                         period='train', 
+                         period='train', # train and val ratios are 0.7, 0.15
+                         stride=5, pred_length=15,  
                          metadata=STATION_METADATA)
 train_loader = DataLoader(ds_train, 
                           batch_size=batch_size, 
@@ -81,6 +82,8 @@ ds_val = SnotelDataset(basins=basins,
                        period='val',
                        means=ds_train.get_means(), 
                        stds=ds_train.get_stds(), 
+                       pred_length=15,
+                       stride=5,
                        metadata=STATION_METADATA)
 val_loader = DataLoader(ds_val, 
                         batch_size=2048, 
@@ -109,7 +112,6 @@ losses = train_and_evaluate(model,
                             val_loader, 
                             snow_17, 
                             limits, 
-                            experiment_name=f'basins_{idx}_to_{idx+100}_{batch_size}_{hidden_size}_{learning_rate}', 
+                            experiment_name=f'basins_{idx}_to_{idx+200}_b{batch_size}_h{hidden_size}_lr{learning_rate}_reg{20}', 
                             num_epochs=epochs, 
                             device=device)
-

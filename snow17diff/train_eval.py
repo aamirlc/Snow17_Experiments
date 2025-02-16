@@ -13,6 +13,8 @@ def train(model,
           dataloader, 
           snow_model, 
           parameter_limits, 
+          pred_length=15,
+          lambda_penalty=0.1,
           device='cuda'):
 
     """Training of an epoch."""
@@ -54,10 +56,18 @@ def train(model,
         pxtemp1 = torch.sigmoid(pxtemp1) * (parameter_limits['pxtemp1'][1] - parameter_limits['pxtemp1'][0]) + parameter_limits['pxtemp1'][0]
         pxtemp2 = torch.sigmoid(pxtemp2) * (parameter_limits['pxtemp2'][1] - parameter_limits['pxtemp2'][0]) + parameter_limits['pxtemp2'][0]
 
+        all_params = torch.stack([uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2], dim=-1)
+
+        param_change = (all_params[:, 1:, :] - all_params[:, :-1, :]) / (all_params[:, :-1, :] + 1e-5) # to avoid division by zero
+        penalty_mask = (param_change > 0.2).float() 
+        penalty = torch.sum(penalty_mask * param_change) * lambda_penalty
+
         y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
-                                 mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device)
+                                 mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device) 
         
-        loss = F.mse_loss(oo, y_pred[:, -15:]) # 30 days
+        # add a penalty if the parameters exceed previous day's values by 20% or more
+
+        loss = F.mse_loss(oo, y_pred[:, -pred_length:]) + (penalty).to(device) # 30 days
 
         loss.backward()
         optimizer.step()
@@ -73,7 +83,8 @@ def evaluate(model,
              optimizer, 
              dataloader, 
              snow_model, 
-             parameter_limits, 
+             parameter_limits,
+             pred_length=15,
              device='cuda'):
     
     """Validation of an epoch."""
@@ -121,12 +132,12 @@ def evaluate(model,
             y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
                                  mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device)
 
-            loss = F.mse_loss(oo, y_pred[:, -15:]) # 30 days
+            loss = F.mse_loss(oo, y_pred[:, -pred_length:]) # 30 days
 
             loss_avg += loss.item()
 
-            obs.append(oo.cpu().numpy())
-            preds.append(y_pred[:, -15:].cpu().numpy()) # 30 days
+            obs.append(oo[:, -pred_length:].cpu().numpy())
+            preds.append(y_pred[:, -pred_length:].cpu().numpy()) #FIXME 
 
             pbar.update(1)
             pbar.set_postfix(loss=loss.item())
