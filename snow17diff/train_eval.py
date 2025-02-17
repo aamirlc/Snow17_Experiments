@@ -64,8 +64,6 @@ def train(model,
 
         y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
                                  mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device) 
-        
-        # add a penalty if the parameters exceed previous day's values by 20% or more
 
         loss = F.mse_loss(oo, y_pred[:, -pred_length:]) + (penalty).to(device) # 30 days
 
