@@ -205,8 +205,12 @@ def kfold_training(
     experiment_name="experiment",
 ):
     
-    site_ids = np.array(list(set(dataset.basins)))
-    train_val_sites, test_sites = train_test_split(site_ids, test_size=0.2, random_state=42)
+    basins = dataset.basins
+    site_idx = np.array(list(set(dataset.station_ids)))
+    site_ids = [basins[i] for i in site_idx]
+    site_ids = np.array(site_ids)
+
+    train_val_sites, test_sites = train_test_split(site_idx, test_size=0.2, random_state=42)
 
     pd.DataFrame(test_sites, columns=["site_id"]).to_csv("test_sites.csv", index=False)
     
@@ -220,8 +224,8 @@ def kfold_training(
 
         train_sites, val_sites = train_val_sites[train_idx], train_val_sites[val_idx]
 
-        train_idx = [i for i in range(len(dataset)) if dataset.basins[i] in train_sites]
-        val_idx = [i for i in range(len(dataset)) if dataset.basins[i] in val_sites]
+        train_idx = [i for i in range(len(dataset)) if dataset.station_ids[i] in train_sites]
+        val_idx = [i for i in range(len(dataset)) if dataset.station_ids[i] in val_sites]
 
         # subsets
 

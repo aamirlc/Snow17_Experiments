@@ -37,7 +37,7 @@ limits = {
 # Metadata
 
 stations = pd.read_csv('snotel_locations.csv')
-selected_sites = pd.read_csv('selected_sites.csv')
+selected_sites = pd.read_csv('../selected_sites.csv')
 
 
 STATION_METADATA = {} 
@@ -78,15 +78,8 @@ learning_rate = 0.001
 ds_train = SnotelDataset(basins=train_basins, 
                          seq_length=sequence_length, 
                          period='train',
-                         train_ratio=1.0, 
-                         val_ratio=0.0,
                          stride=5, pred_length=15,  
                          metadata=STATION_METADATA)
-train_loader = DataLoader(ds_train, 
-                          batch_size=batch_size, 
-                          num_workers=10, 
-                          pin_memory=True, 
-                          shuffle=True)
 
 # Snow model setup
 # components of the hybrid model 
@@ -124,5 +117,9 @@ results = kfold_training(
     device="cuda",
     model_args={'input_size': ds_train.x.shape[-1], 
                 'hidden_size': 64, 
-                'output_size': 8}
+                'output_size': 8},
+    experiment_name='fold_10_batch_1024_hidden_64_lr_0.001',
+    limits=limits,
 )
+
+
