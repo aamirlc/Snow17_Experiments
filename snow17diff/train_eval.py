@@ -1,9 +1,15 @@
 import numpy as np
+import pandas as pd
 from tqdm import tqdm
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.optim import Adam
+
+from torch.utils.data import DataLoader, Subset
+
+from sklearn.model_selection import KFold, train_test_split
 
 from utils import get_julian_day
 
@@ -14,7 +20,6 @@ def train(model,
           snow_model, 
           parameter_limits, 
           pred_length=15,
-          lambda_penalty=0.1,
           device='cuda'):
 
     """Training of an epoch."""
@@ -56,16 +61,16 @@ def train(model,
         pxtemp1 = torch.sigmoid(pxtemp1) * (parameter_limits['pxtemp1'][1] - parameter_limits['pxtemp1'][0]) + parameter_limits['pxtemp1'][0]
         pxtemp2 = torch.sigmoid(pxtemp2) * (parameter_limits['pxtemp2'][1] - parameter_limits['pxtemp2'][0]) + parameter_limits['pxtemp2'][0]
 
-        all_params = torch.stack([uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2], dim=-1)
+        # all_params = torch.stack([uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2], dim=-1)
 
-        param_change = (all_params[:, 1:, :] - all_params[:, :-1, :]) / (all_params[:, :-1, :] + 1e-5) # to avoid division by zero
-        penalty_mask = (param_change > 0.2).float() 
-        penalty = torch.sum(penalty_mask * param_change) * lambda_penalty
+        # param_change = (all_params[:, 1:, :] - all_params[:, :-1, :]) / (all_params[:, :-1, :] + 1e-5) # to avoid division by zero
+        # penalty_mask = (param_change > 0.1).float() 
+        # penalty = torch.sum(penalty_mask * param_change) * lambda_penalty
 
         y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
                                  mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device) 
 
-        loss = F.mse_loss(oo, y_pred[:, -pred_length:]) + (penalty).to(device) # 30 days
+        loss = F.mse_loss(oo, y_pred[:, -pred_length:]) # 30 days
 
         loss.backward()
         optimizer.step()
@@ -149,12 +154,12 @@ def evaluate(model,
 def train_and_evaluate(model, 
                        optimizer, 
                        train_loader, 
-                       val_loader, 
                        snow_model, 
                        lim, 
                        save_path='../experiment_states', 
                        experiment_name='dummy_name', 
-                       num_epochs=10, 
+                       num_epochs=10,
+                       val_loader=None, 
                        device='cuda'):
     
     """Training and evaluation loop."""
@@ -167,18 +172,94 @@ def train_and_evaluate(model,
         # Training and eval
 
         train_loss = train(model, optimizer, train_loader, snow_model, lim)
-        val_loss, _, _ = evaluate(model, optimizer, val_loader, snow_model, lim)
+        if val_loader is not None:
+            val_loss, _, _ = evaluate(model, optimizer, val_loader, snow_model, lim)
+            history['val_loss'].append(val_loss)
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                torch.save(model.state_dict(), best_model_path)  
+                print(f"Best model saved at epoch {epoch + 1} with Val Loss: {val_loss:.4f}")
 
-        # Store losses
         history['train_loss'].append(train_loss)
-        history['val_loss'].append(val_loss)
 
-        # saving the best model
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            torch.save(model.state_dict(), best_model_path)  
-            print(f"Best model saved at epoch {epoch + 1} with Val Loss: {val_loss:.4f}")
-
-        print(f"Epoch {epoch + 1}/{num_epochs}: Train Loss = {train_loss:.4f}, Val Loss = {val_loss:.4f}")
+        print(f"Epoch {epoch + 1}/{num_epochs}: Train Loss = {train_loss:.4f}")
+        torch.save(model.state_dict(), best_model_path)  
 
     return history
+
+def initialize_optimizer(model):
+    return Adam(model.parameters(), lr=0.001)
+
+def kfold_training(
+    model_class,   # LSTM
+    dataset,    # PyTorch dataset
+    snow_model,    # Differentiable Snow-17 model
+    epochs,   # epochs for training 
+    optimizer_fn,  # Function to initialize optimizer
+    k_folds=10,    # Number of cross-validation folds
+    batch_size=1024,
+    save_path="./",
+    device="cuda",
+    limits=None, 
+    model_args=None, 
+    experiment_name="experiment",
+):
+    
+    site_ids = np.array(list(set(dataset.basins)))
+    train_val_sites, test_sites = train_test_split(site_ids, test_size=0.2, random_state=42)
+
+    pd.DataFrame(test_sites, columns=["site_id"]).to_csv("test_sites.csv", index=False)
+    
+    kfold = KFold(n_splits=k_folds, shuffle=True, random_state=42)
+
+    results = {'fold_train_loss': [], 'fold_val_loss': []}
+
+    for fold, (train_idx, val_idx) in enumerate(kfold.split(train_val_sites)):
+        
+        print(f"Fold {fold + 1}/{k_folds}")
+
+        train_sites, val_sites = train_val_sites[train_idx], train_val_sites[val_idx]
+
+        train_idx = [i for i in range(len(dataset)) if dataset.basins[i] in train_sites]
+        val_idx = [i for i in range(len(dataset)) if dataset.basins[i] in val_sites]
+
+        # subsets
+
+        train_subset = Subset(dataset, train_idx)
+        val_subset = Subset(dataset, val_idx)
+
+        train_loader = DataLoader(train_subset, batch_size=batch_size, num_workers=10, pin_memory=True, shuffle=True)
+        val_loader = DataLoader(val_subset, batch_size=batch_size, num_workers=10, pin_memory=True, shuffle=False)
+
+        # initialize model and optimizer
+        model = model_class(**model_args).to(device)  # reinitialize model for each fold
+        optimizer = optimizer_fn(model)
+
+        # train and evaluate for this fold
+        history = train_and_evaluate(
+            model=model,
+            optimizer=optimizer,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            snow_model=snow_model,
+            lim=limits,
+            num_epochs=epochs,
+            device=device, 
+            experiment_name=experiment_name,
+        )
+
+        # Track average losses for this fold
+        avg_train_loss = sum(history['train_loss']) / len(history['train_loss'])
+        avg_val_loss = sum(history['val_loss']) / len(history['val_loss'])
+        results['fold_train_loss'].append(avg_train_loss)
+        results['fold_val_loss'].append(avg_val_loss)
+
+        print(f"Fold {fold + 1}: Avg Train Loss = {avg_train_loss:.4f}, Avg Val Loss = {avg_val_loss:.4f}")
+
+    # Compute overall averages
+    results['avg_train_loss'] = sum(results['fold_train_loss']) / k_folds
+    results['avg_val_loss'] = sum(results['fold_val_loss']) / k_folds
+
+    print(f"\nCross-Validation Complete: Avg Train Loss = {results['avg_train_loss']:.4f}, Avg Val Loss = {results['avg_val_loss']:.4f}")
+
+    return results
