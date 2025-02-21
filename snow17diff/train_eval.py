@@ -198,7 +198,7 @@ def kfold_training(
     optimizer_fn,  # Function to initialize optimizer
     k_folds=10,    # Number of cross-validation folds
     batch_size=1024,
-    save_path="./",
+    save_path="../experiment_states",
     device="cuda",
     limits=None, 
     model_args=None, 
@@ -206,13 +206,17 @@ def kfold_training(
 ):
     
     basins = dataset.basins
-    site_idx = np.array(list(set(dataset.station_ids)))
-    site_ids = [basins[i] for i in site_idx]
-    site_ids = np.array(site_ids)
 
-    train_val_sites, test_sites = train_test_split(site_idx, test_size=0.2, random_state=42)
+    initial_fold_loss = float('inf')
+    best_fold = 0
 
-    pd.DataFrame(test_sites, columns=["site_id"]).to_csv("test_sites.csv", index=False)
+    idx = np.unique(dataset.station_ids)
+
+    train_val_sites, test_sites = train_test_split(idx, test_size=0.2, random_state=42)
+
+    test_sites = [dataset.basins[i] for i in test_sites]
+
+    pd.DataFrame(test_sites).to_csv(f"{save_path}/test_sites.csv", index=False)
     
     kfold = KFold(n_splits=k_folds, shuffle=True, random_state=42)
 
@@ -222,15 +226,15 @@ def kfold_training(
         
         print(f"Fold {fold + 1}/{k_folds}")
 
-        train_sites, val_sites = train_val_sites[train_idx], train_val_sites[val_idx]
+        train_sites, val_sites = idx[train_idx], idx[val_idx]
 
-        train_idx = [i for i in range(len(dataset)) if dataset.station_ids[i] in train_sites]
-        val_idx = [i for i in range(len(dataset)) if dataset.station_ids[i] in val_sites]
+        train_id = [i for i in range(len(dataset)) if dataset.station_ids[i] in train_sites]
+        val_id = [i for i in range(len(dataset)) if dataset.station_ids[i] in val_sites]
 
         # subsets
 
-        train_subset = Subset(dataset, train_idx)
-        val_subset = Subset(dataset, val_idx)
+        train_subset = Subset(dataset, train_id)
+        val_subset = Subset(dataset, val_id)
 
         train_loader = DataLoader(train_subset, batch_size=batch_size, num_workers=10, pin_memory=True, shuffle=True)
         val_loader = DataLoader(val_subset, batch_size=batch_size, num_workers=10, pin_memory=True, shuffle=False)
@@ -263,6 +267,12 @@ def kfold_training(
     # Compute overall averages
     results['avg_train_loss'] = sum(results['fold_train_loss']) / k_folds
     results['avg_val_loss'] = sum(results['fold_val_loss']) / k_folds
+
+    if results['avg_val_loss'] < initial_fold_loss:
+        initial_fold_loss = results['avg_val_loss']
+        best_fold = fold
+
+    torch.save(model.state_dict(), f"{save_path}/{experiment_name}_best_fold_{best_fold}.pth")
 
     print(f"\nCross-Validation Complete: Avg Train Loss = {results['avg_train_loss']:.4f}, Avg Val Loss = {results['avg_val_loss']:.4f}")
 

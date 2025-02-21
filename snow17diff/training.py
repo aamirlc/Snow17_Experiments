@@ -113,7 +113,7 @@ results = kfold_training(
     optimizer_fn=initialize_optimizer,
     k_folds=10,
     batch_size=1024,
-    save_path="./",
+    save_path="../experiment_states",
     device="cuda",
     model_args={'input_size': ds_train.x.shape[-1], 
                 'hidden_size': 64, 
