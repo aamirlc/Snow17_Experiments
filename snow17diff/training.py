@@ -78,7 +78,9 @@ learning_rate = 0.001
 ds_train = SnotelDataset(basins=train_basins, 
                          seq_length=sequence_length, 
                          period='train',
-                         stride=5, pred_length=15,  
+                         stride=5, 
+                         pred_length=15,
+                         train_ratio=1.0,  
                          metadata=STATION_METADATA)
 
 # Snow model setup
@@ -103,6 +105,7 @@ optimizer = Adam(model.parameters(), lr=learning_rate)
 #                             limits, 
 #                             experiment_name=f'b{batch_size}_h{hidden_size}_lr{learning_rate}_reg{10}', 
 #                             num_epochs=epochs, 
+#                             val_loader=val_loader,
 #                             device=device)
 
 results = kfold_training(
@@ -118,7 +121,7 @@ results = kfold_training(
     model_args={'input_size': ds_train.x.shape[-1], 
                 'hidden_size': 64, 
                 'output_size': 8},
-    experiment_name='fold_10_batch_1024_hidden_64_lr_0.001',
+    experiment_name='experiment_1',
     limits=limits,
 )
 
