@@ -215,7 +215,8 @@ def kfold_training(
     
     kfold = KFold(n_splits=k_folds, shuffle=True, random_state=42)
 
-    results = {'fold_train_loss': [], 'fold_val_loss': []}
+    results = {'fold_train_loss': [], 'fold_val_loss': [],
+               'avg_train_loss': 0, 'avg_val_loss': 0}
 
     for fold, (train_idx, val_idx) in enumerate(kfold.split(train_val_sites)):
         
@@ -268,8 +269,8 @@ def kfold_training(
 
         print(f"Fold {fold + 1}: Avg Train Loss = {avg_train_loss:.4f}, Avg Val Loss = {avg_val_loss:.4f}")
 
-        if results['avg_val_loss'] < initial_fold_loss:
-            initial_fold_loss = results['avg_val_loss']
+        if results['fold_val_loss'][-1] < initial_fold_loss:
+            initial_fold_loss = results['fold_val_loss'][-1]
             best_fold = fold
             torch.save(model.state_dict(), f"{save_path}/{experiment_name}_best_fold_{best_fold}.pth")
         
