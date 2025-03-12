@@ -13,7 +13,7 @@ class SNOW17Diff(torch.nn.Module):
        plwhc, pxtemp1, pxtemp2):
         """Forward pass of the SNOW-17 model.""" 
 
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        device = torch.device('cuda:7' if torch.cuda.is_available() else 'cpu')
 
         assert prec.shape == tair.shape   
         # Initialization

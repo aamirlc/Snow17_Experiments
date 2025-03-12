@@ -52,7 +52,7 @@ def compute_metrics(y, y_pred):
     """
     Computes meterics for model evaluation.
     """
-    rmse = root_mean_squared_error(y, y_pred)
+    rmse = root_mean_squared_error(y, y_pred) / (y.max() - y.min())
     mae = mean_absolute_error(y, y_pred)
     nse = r2_score(y, y_pred)
 

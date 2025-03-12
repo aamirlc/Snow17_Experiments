@@ -15,7 +15,7 @@ from snotel_dataset import SnotelDataset
 from diff_snow17 import SNOW17Diff
 from lstm import ParameterLSTM
 from utils import get_julian_day, param_scaler # rn the param scaler is not used, but it will be used in the future
-from train_eval import train, evaluate, train_and_evaluate, kfold_training, initialize_optimizer
+from train_eval import train, evaluate, train_and_evaluate, group_k_fold_training, initialize_optimizer
 
 # Device configuration
 
@@ -108,21 +108,38 @@ optimizer = Adam(model.parameters(), lr=learning_rate)
 #                             val_loader=val_loader,
 #                             device=device)
 
-results = kfold_training(
-    ParameterLSTM,
-    ds_train, 
-    snow_17,
+# results = group_k_fold_training(
+#     ParameterLSTM,
+#     ds_train, 
+#     snow_17,
+#     epochs=10,
+#     optimizer_fn=initialize_optimizer,
+#     k_folds=10,
+#     batch_size=1024,
+#     save_path="../experiment_states",
+#     device="cuda",
+#     model_args={'input_size': ds_train.x.shape[-1], 
+#                 'hidden_size': 64, 
+#                 'output_size': 8},
+#     experiment_name='experiment_1',
+#     limits=limits,
+# )
+
+
+results = group_k_fold_training(
+    model_class=ParameterLSTM,
+    dataset=ds_train, 
+    snow_model=snow_17,
     epochs=10,
     optimizer_fn=initialize_optimizer,
-    k_folds=10,
+    k_folds=5, 
     batch_size=1024,
-    save_path="../experiment_states",
+    save_path="../experiment_states_refined",
     device="cuda",
     model_args={'input_size': ds_train.x.shape[-1], 
                 'hidden_size': 64, 
                 'output_size': 8},
     experiment_name='experiment_1',
     limits=limits,
+    pred_length=15  # Make sure to pass your prediction length
 )
-
-
