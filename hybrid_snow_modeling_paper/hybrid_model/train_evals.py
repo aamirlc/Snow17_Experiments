@@ -4,7 +4,7 @@ import pandas as pd
 from tqdm import tqdm
 import json
 
-from snotel_dataset import SnotelDataset
+from src.snotel_dataset import SnotelDataset
 from torch.optim import Adam
 import torch.nn as nn
 from torch.nn import functional as F
@@ -21,7 +21,7 @@ def train(model,
           snow_model, 
           parameter_limits, 
           pred_length=15,
-          device='cuda'):
+          device='cuda:7'):
 
     """Training of an epoch."""
 
@@ -44,6 +44,8 @@ def train(model,
         optimizer.zero_grad() 
 
         params = model(x)
+
+
         uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2 = params.permute(2, 0, 1) # trying to estimate all the parameters of the snow model
         uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2 = (
             uadj.to(device), mfmax.to(device),
@@ -68,8 +70,23 @@ def train(model,
         # penalty_mask = (param_change > 0.1).float() 
         # penalty = torch.sum(penalty_mask * param_change) * lambda_penalty
 
+        print("pxtemp1 (scaled):", pxtemp1.min().item(), pxtemp1.max().item())
+        print("pxtemp2 (scaled):", pxtemp2.min().item(), pxtemp2.max().item())
+        print("Any pxtemp1 > pxtemp2?", torch.any(pxtemp1 > pxtemp2).item())
+        print("Min diff:", (pxtemp2 - pxtemp1).min().item())
+
+
         y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
                                  mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device) 
+        
+        if torch.isnan(params).any():
+            print(f"NaN in model output at batch {i}")
+            continue  # or break if debugging
+
+        if torch.isnan(y_pred).any():
+            print(f"NaN in y_pred at batch {i}")
+            print("params:", params)
+            continue
 
         loss = F.mse_loss(oo, y_pred[:, -pred_length:]) # 30 days
 
@@ -83,37 +100,33 @@ def train(model,
 
     return loss_avg / len(dataloader)
 
-def evaluate(model, 
-             optimizer, 
-             dataloader, 
-             snow_model, 
-             parameter_limits,
-             pred_length=15,
-             device='cuda:7'):
-    
+def evaluate(model, optimizer, dataloader, snow_model, parameter_limits, pred_length=15, device='cuda:7'):
     """Validation of an epoch."""
-
     model.eval()
     criterion = nn.MSELoss()
     loss_avg = 0.0
-
-    obs, preds, dates, param = [], [], [], []
-
+    
+    obs, preds, dates = [], [], []
+    
+    # Dictionary to store parameters with dates as keys
+    param_dict = {}
+    
     pbar = tqdm(total=len(dataloader), desc="Evaluation", unit="batch")
-
+    
     with torch.no_grad():
         for i, (x, y, stations, d, oi, oo, statics) in enumerate(dataloader):
             x, y = x.to(device), y.to(device).double()
             oi, oo = oi.to(device), oo.to(device).double()
             statics, stations = statics.to(device), stations.to(device)
-
+            
             latitude, elevation = float((statics[0, 0].item())), float((statics[0, 1].item()))
-            date = d[:, :, 0]
+            date = d[:, :, 0]  # This is the date tensor
             jday = get_julian_day(date).to(device)
-
-            optimizer.zero_grad()
-
+            
+            #optimizer.zero_grad()
+            
             params = model(x)
+            
             uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2 = params.permute(2, 0, 1) # trying to estimate all the parameters of the snow model
             uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2 = (
                 uadj.to(device), mfmax.to(device),
@@ -121,9 +134,6 @@ def evaluate(model,
                 pxtemp1.to(device), pxtemp2.to(device))
             
             # applying constraints on the parameters
-
-            # shapes are (batch, seq)
-
             uadj = torch.sigmoid(uadj) * (parameter_limits['uadj'][1] - parameter_limits['uadj'][0]) + parameter_limits['uadj'][0]
             mfmax = torch.sigmoid(mfmax) * (parameter_limits['mfmax'][1] - parameter_limits['mfmax'][0]) + parameter_limits['mfmax'][0]
             mfmin = torch.sigmoid(mfmin) * (parameter_limits['mfmin'][1] - parameter_limits['mfmin'][0]) + parameter_limits['mfmin'][0]
@@ -132,26 +142,174 @@ def evaluate(model,
             plwhc = torch.sigmoid(plwhc) * (parameter_limits['plwhc'][1] - parameter_limits['plwhc'][0]) + parameter_limits['plwhc'][0]
             pxtemp1 = torch.sigmoid(pxtemp1) * (parameter_limits['pxtemp1'][1] - parameter_limits['pxtemp1'][0]) + parameter_limits['pxtemp1'][0]
             pxtemp2 = torch.sigmoid(pxtemp2) * (parameter_limits['pxtemp2'][1] - parameter_limits['pxtemp2'][0]) + parameter_limits['pxtemp2'][0]
-
+            
             y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
-                                 mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device)
-
+                                mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device)
+            
             loss = F.mse_loss(oo, y_pred[:, -pred_length:]) # 30 days
-
             loss_avg += loss.item()
-
+            
             obs.append(oo[:, -pred_length:].cpu().numpy())
-            preds.append(y_pred[:, -pred_length:].cpu().numpy()) #FIXME 
-            dates.append(date[:, -pred_length:].cpu().numpy())
-            param.append(params.permute(2, 0, 1).cpu().numpy())
-
+            preds.append(y_pred[:, -pred_length:].cpu().numpy()) #FIXME
+            
+            # Convert parameters to numpy and store with proper dates
+            date_np = date.cpu().numpy()
+            
+            # Store constrained parameter values (not the raw model output)
+            param_values = {
+                'uadj': uadj.cpu().numpy(),
+                'mfmax': mfmax.cpu().numpy(),
+                'mfmin': mfmin.cpu().numpy(),
+                'tipm': tipm.cpu().numpy(),
+                'nmf': nmf.cpu().numpy(),
+                'plwhc': plwhc.cpu().numpy(),
+                'pxtemp1': pxtemp1.cpu().numpy(),
+                'pxtemp2': pxtemp2.cpu().numpy()
+            }
+            
+            # Store parameters by date
+            for seq_idx in range(date_np.shape[0]):
+                for day_idx in range(date_np.shape[1]):
+                    # Convert date to a string key - ensure it's unique
+                    date_key = str(int(date_np[seq_idx, day_idx]))
+                    
+                    if date_key not in param_dict:
+                        param_dict[date_key] = {
+                            'uadj': [],
+                            'mfmax': [],
+                            'mfmin': [],
+                            'tipm': [],
+                            'nmf': [],
+                            'plwhc': [],
+                            'pxtemp1': [],
+                            'pxtemp2': []
+                        }
+                    
+                    # Add parameter values for this date
+                    for param_name, param_tensor in param_values.items():
+                        param_dict[date_key][param_name].append(float(param_tensor[seq_idx, day_idx]))
+            
+            dates.append(date_np)
+            
             pbar.update(1)
             pbar.set_postfix(loss=loss.item())
-
+    
+    # Average parameters for each date
+    final_params = {}
+    for date_key, params in param_dict.items():
+        final_params[date_key] = {}
+        for param_name, values in params.items():
+            if values:  # Check if the list is not empty
+                final_params[date_key][param_name] = np.mean(values)
+    
+    # Debug printing to see if parameters are being stored correctly
+    print(f"Number of unique dates with parameters: {len(final_params)}")
+    if len(final_params) > 0:
+        sample_date = list(final_params.keys())[0]
+        print(f"Sample parameters for date {sample_date}: {final_params[sample_date]}")
+    
     obs = np.concatenate(obs, axis=0)
     preds = np.concatenate(preds, axis=0)
+    dates = np.concatenate(dates, axis=0)
     
-    return loss_avg / len(dataloader), obs, preds, dates, param
+    return loss_avg / len(dataloader), obs, preds, dates, final_params
+
+def evaluatesss(model, optimizer, dataloader, snow_model, parameter_limits, pred_length=15, device='cuda:7'):
+    """Validation of an epoch."""
+    model.eval()
+    criterion = nn.MSELoss()
+    loss_avg = 0.0
+    
+    obs, preds, dates = [], [], []
+    
+    # Dictionary to store parameters with dates as keys
+    param_dict = {}
+    
+    pbar = tqdm(total=len(dataloader), desc="Evaluation", unit="batch")
+    
+    with torch.no_grad():
+        for i, (x, y, stations, d, oi, oo, statics) in enumerate(dataloader):
+            x, y = x.to(device), y.to(device).double()
+            oi, oo = oi.to(device), oo.to(device).double()
+            statics, stations = statics.to(device), stations.to(device)
+            
+            latitude, elevation = float((statics[0, 0].item())), float((statics[0, 1].item()))
+            date = d[:, :, 0]
+            jday = get_julian_day(date).to(device)
+            
+            optimizer.zero_grad()
+            
+            params = model(x)
+            uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2 = params.permute(2, 0, 1)
+            uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2 = (
+                uadj.to(device), mfmax.to(device),
+                mfmin.to(device), tipm.to(device), nmf.to(device), plwhc.to(device),
+                pxtemp1.to(device), pxtemp2.to(device))
+            
+            # applying constraints on the parameters
+            uadj = torch.sigmoid(uadj) * (parameter_limits['uadj'][1] - parameter_limits['uadj'][0]) + parameter_limits['uadj'][0]
+            mfmax = torch.sigmoid(mfmax) * (parameter_limits['mfmax'][1] - parameter_limits['mfmax'][0]) + parameter_limits['mfmax'][0]
+            mfmin = torch.sigmoid(mfmin) * (parameter_limits['mfmin'][1] - parameter_limits['mfmin'][0]) + parameter_limits['mfmin'][0]
+            tipm = torch.sigmoid(tipm) * (parameter_limits['tipm'][1] - parameter_limits['tipm'][0]) + parameter_limits['tipm'][0]
+            nmf = torch.sigmoid(nmf) * (parameter_limits['nmf'][1] - parameter_limits['nmf'][0]) + parameter_limits['nmf'][0]
+            plwhc = torch.sigmoid(plwhc) * (parameter_limits['plwhc'][1] - parameter_limits['plwhc'][0]) + parameter_limits['plwhc'][0]
+            pxtemp1 = torch.sigmoid(pxtemp1) * (parameter_limits['pxtemp1'][1] - parameter_limits['pxtemp1'][0]) + parameter_limits['pxtemp1'][0]
+            pxtemp2 = torch.sigmoid(pxtemp2) * (parameter_limits['pxtemp2'][1] - parameter_limits['pxtemp2'][0]) + parameter_limits['pxtemp2'][0]
+            
+            y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, 1.0, uadj, 1.0,
+                                mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2).to(device)
+            
+            loss = F.mse_loss(oo, y_pred[:, -pred_length:])
+            loss_avg += loss.item()
+            
+            obs.append(oo[:, -pred_length:].cpu().numpy())
+            preds.append(y_pred[:, -pred_length:].cpu().numpy())
+            
+            # Store date and parameter values
+            date_array = date.cpu().numpy()
+            param_values = params.permute(2, 0, 1).cpu().numpy()
+            
+            # Create a structured parameter dictionary
+            for seq_idx in range(date_array.shape[0]):
+                for time_idx in range(date_array.shape[1]):
+                    # Convert date to string format for dictionary key
+                    date_str = str(date_array[seq_idx, time_idx])
+                    
+                    # Initialize entry if not exists
+                    if date_str not in param_dict:
+                        param_dict[date_str] = {
+                            'uadj': [],
+                            'mfmax': [],
+                            'mfmin': [],
+                            'tipm': [],
+                            'nmf': [],
+                            'plwhc': [],
+                            'pxtemp1': [],
+                            'pxtemp2': []
+                        }
+                    
+                    # Append parameter values
+                    param_names = ['uadj', 'mfmax', 'mfmin', 'tipm', 'nmf', 'plwhc', 'pxtemp1', 'pxtemp2']
+                    for param_idx, param_name in enumerate(param_names):
+                        param_dict[date_str][param_name].append(float(param_values[param_idx, seq_idx, time_idx]))
+            
+            dates.append(date_array)
+            
+            pbar.update(1)
+            pbar.set_postfix(loss=loss.item())
+    
+    # Process param_dict to get final values (e.g., average)
+    final_params = {}
+    for date_str, params in param_dict.items():
+        final_params[date_str] = {}
+        for param_name, values in params.items():
+            final_params[date_str][param_name] = np.mean(values)  # Average of all values
+    
+    obs = np.concatenate(obs, axis=0)
+    preds = np.concatenate(preds, axis=0)
+    dates = np.concatenate(dates, axis=0)
+    
+    return loss_avg / len(dataloader), obs, preds, dates, final_params
 
 
 def train_and_evaluate(model, 
@@ -192,100 +350,6 @@ def train_and_evaluate(model,
 def initialize_optimizer(model):
     return Adam(model.parameters(), lr=0.001)
 
-# def kfold_training(
-#     model_class,   # LSTM
-#     dataset,    # PyTorch dataset
-#     snow_model,    # Differentiable Snow-17 model
-#     epochs,   # epochs for training 
-#     optimizer_fn,  # Function to initialize optimizer
-#     k_folds=10,    # Number of cross-validation folds
-#     batch_size=1024,
-#     save_path="../experiment_states",
-#     device="cuda",
-#     limits=None, 
-#     model_args=None, 
-#     experiment_name="experiment",
-# ):
-    
-#     initial_fold_loss = float('inf')
-#     best_fold = 0
-
-#     unique_sites = dataset.basins
-
-#     train_val_sites, test_sites = train_test_split(unique_sites, test_size=0.2, random_state=42)
-
-#     pd.DataFrame(test_sites).to_csv(f"{save_path}/test_sites.csv", index=False)
-    
-#     kfold = KFold(n_splits=k_folds, shuffle=True, random_state=42)
-
-#     results = {'fold_train_loss': [], 'fold_val_loss': [],
-#                'avg_train_loss': 0, 'avg_val_loss': 0}
-
-#     for fold, (train_idx, val_idx) in enumerate(kfold.split(train_val_sites)):
-        
-#         print(f"Fold {fold + 1}/{k_folds}")
-
-#         train_basins = [train_val_sites[i] for i in train_idx]
-#         val_basins = [train_val_sites[i] for i in val_idx]
-
-#         train_dataset = SnotelDataset(basins=train_basins,
-#                                         seq_length=dataset.seq_length,
-#                                         period='train',
-#                                         stride=dataset.stride,
-#                                         pred_length=dataset.pred_length,
-#                                         train_ratio=dataset.train_ratio,
-#                                         metadata=dataset.metadata)
-        
-#         val_dataset = SnotelDataset(basins=val_basins,
-#                                         seq_length=dataset.seq_length,
-#                                         period='train',  # since my dataset ha in-built temporal splitting, I need to avoid that here
-#                                         stride=dataset.stride,
-#                                         pred_length=dataset.pred_length,
-#                                         train_ratio=dataset.train_ratio,
-#                                         metadata=dataset.metadata)
-
-#         train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-#         val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)      
-
-#         # initialize model and optimizer
-#         model = model_class(**model_args).to(device)  # reinitialize model for each fold
-#         optimizer = optimizer_fn(model)
-
-#         # train and evaluate for this fold
-#         history = train_and_evaluate(
-#             model=model,
-#             optimizer=optimizer,
-#             train_loader=train_loader,
-#             val_loader=val_loader,
-#             snow_model=snow_model,
-#             lim=limits,
-#             num_epochs=epochs,
-#             device=device, 
-#             experiment_name=f'{experiment_name}_fold_{fold}',
-#         )
-
-#         # Track average losses for this fold
-#         avg_train_loss = sum(history['train_loss']) / len(history['train_loss'])
-#         avg_val_loss = sum(history['val_loss']) / len(history['val_loss'])
-#         results['fold_train_loss'].append(avg_train_loss)
-#         results['fold_val_loss'].append(avg_val_loss)
-
-#         print(f"Fold {fold + 1}: Avg Train Loss = {avg_train_loss:.4f}, Avg Val Loss = {avg_val_loss:.4f}")
-
-#         if results['fold_val_loss'][-1] < initial_fold_loss:
-#             initial_fold_loss = results['fold_val_loss'][-1]
-#             best_fold = fold
-#             torch.save(model.state_dict(), f"{save_path}/{experiment_name}_best_fold_{best_fold}.pth")
-        
-#         torch.save(model.state_dict(), f"{save_path}/{experiment_name}_fold_{fold}.pth")
-
-#     # Compute overall averages
-#     results['avg_train_loss'] = sum(results['fold_train_loss']) / k_folds
-#     results['avg_val_loss'] = sum(results['fold_val_loss']) / k_folds 
-
-#     print(f"\nCross-Validation Complete: Avg Train Loss = {results['avg_train_loss']:.4f}, Avg Val Loss = {results['avg_val_loss']:.4f}")
-
-#     return results
 
 def group_k_fold_training(
     model_class,         # LSTM
@@ -293,14 +357,15 @@ def group_k_fold_training(
     snow_model,          # Differentiable Snow-17 model
     epochs,              # epochs for training 
     optimizer_fn,        # Function to initialize optimizer
-    k_folds=5,           # Number of folds to ensure all sites are used as test once
+    k_folds=4,           # Number of folds to ensure all sites are used as test once
     batch_size=1024,
     save_path="../experiment_states",
     device="cuda:7",
     limits=None,         # Parameter limits
     model_args=None,     # Model initialization arguments
     experiment_name="experiment",
-    pred_length=15       # Prediction length parameter
+    pred_length=15,       # Prediction length parameter
+    cluster_csv='../clusters.csv'
 ):
     """
     Implements group k-fold cross-validation to ensure all sites are used for testing exactly once.
@@ -317,10 +382,19 @@ def group_k_fold_training(
     
     # Create save directory if it doesn't exist
     os.makedirs(save_path, exist_ok=True)
+
+    cluster_df = pd.read_csv(cluster_csv)
+    site_cluster_map = dict(zip(cluster_df['site_id'], cluster_df['cluster']))
+
+
     
     # Get all unique sites
     unique_sites = dataset.basins
     n_sites = len(unique_sites)
+
+    sites_array = np.array(unique_sites)
+
+    cluster_ids = np.array([site_cluster_map.get(site, -1) for site in unique_sites])
     
     # Prepare for group k-fold
     # Using GroupKFold to ensure each site appears in the test set exactly once
@@ -349,7 +423,7 @@ def group_k_fold_training(
         'split': 'none'        # Will be filled with 'train', 'val', or 'test'
     })
     
-    for fold, (train_val_idx, test_idx) in enumerate(gkf.split(site_indices, groups=site_indices)):
+    for fold, (train_val_idx, test_idx) in enumerate(gkf.split(sites_array, groups=cluster_ids)):
         print(f"\n{'='*50}")
         print(f"Fold {fold + 1}/{k_folds}")
         print(f"{'='*50}")
@@ -359,7 +433,7 @@ def group_k_fold_training(
         train_val_sites = [unique_sites[i] for i in train_val_idx]
         
         # Split train_val into train (75%) and validation (25%) to achieve 60/20/20 overall
-        n_val = len(train_val_sites) // 4  # 25% of 80% = 20% overall
+        n_val = len(train_val_sites) // 5  # 25% of 80% = 20% overall
         
         # To ensure reproducibility, sort first then split
         train_val_sites.sort()
@@ -451,7 +525,7 @@ def group_k_fold_training(
             train_losses.append(train_loss)
             
             # Validate
-            val_loss, _, _, _ = evaluate(
+            val_loss, _, _, _, _ = evaluate(
                 model=model,
                 optimizer=optimizer,
                 dataloader=val_loader,
@@ -499,7 +573,7 @@ def group_k_fold_training(
         checkpoint = torch.load(f"{save_path}/{experiment_name}_fold_{fold}_best.pth")
         model.load_state_dict(checkpoint['model_state_dict'])
         
-        test_loss, test_obs, test_preds, test_dates = evaluate(
+        test_loss, test_obs, test_preds, test_dates, _ = evaluate(
             model=model,
             optimizer=optimizer,
             dataloader=test_loader,
@@ -584,4 +658,3 @@ def group_k_fold_training(
     print(f"Average Best Validation Loss: {summary['best_val_loss'].mean():.6f}")
     
     return results
-

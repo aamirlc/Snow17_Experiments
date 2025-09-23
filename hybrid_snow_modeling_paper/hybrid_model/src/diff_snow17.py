@@ -39,28 +39,30 @@ class SNOW17Diff(torch.nn.Module):
         for i in range(nsteps):
 
             # since the params have a shape of (batch, sequence, 1) we need to assign values for each day
-
+            
+            scfx = scf[i]
             uadjx = uadj[i]
             mfmaxx = mfmax[i]
             mfminx = mfmin[i]
             tipmx = tipm[i]
-            nmfx = nmf[i]
+            nmfx = nmf
             plwhcx = plwhc[i]
             pxtemp1x = pxtemp1[i]
             pxtemp2x = pxtemp2[i]
+            #print(uadj.shape, mfmax.shape)
 
             tipm_dt = 1.0 - (1.0 - tipmx) ** (dt / 6.0) # take this out of the loop once the testings are done
             
             mf = self.melt_function(time[i], dt, lat, mfmaxx, mfminx)
             t_air_mean = tair[i].to(device) #
             precip = prec[i].to(device) #
-            slope = 10.0 / (pxtemp2x - pxtemp1x)
+            slope = 10.0 / ((pxtemp2x - pxtemp1x) + 10e-3)
             average = 0.5 * (pxtemp1x + pxtemp2x)
             sigmoid_input = -slope * (t_air_mean - average)
 
             fracsnow = torch.sigmoid(sigmoid_input)
             fracrain = 1.0 - fracsnow
-            pn = precip * fracsnow * scf
+            pn = precip * fracsnow * scfx
             w_i = w_i + pn
             excess = torch.tensor(0.0, dtype=torch.float64).to(device) #
             rain = precip * fracrain
@@ -226,4 +228,3 @@ class SNOW17Diff(torch.nn.Module):
     
 
         return meltf.to(t.device)
-

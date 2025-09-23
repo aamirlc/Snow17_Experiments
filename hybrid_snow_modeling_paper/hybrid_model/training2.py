@@ -2,7 +2,7 @@ import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-
+import xarray as xr
 import torch
 from torch.optim import Adam
 import torch.nn.functional as F
@@ -11,25 +11,27 @@ from torch.utils.data import DataLoader, Subset
 from sklearn.model_selection import KFold
 from sklearn.metrics import root_mean_squared_error, mean_absolute_error, r2_score
 
-from snotel_dataset import SnotelDataset
-from diff_snow17 import SNOW17Diff
-from lstm import ParameterLSTM
+from src.snotel_dataset import SnotelDataset
+from src.diff_snow17 import SNOW17Diff
+from src.lstm import ParameterLSTM
 from utils import get_julian_day, param_scaler # rn the param scaler is not used, but it will be used in the future
-from train_eval import train, evaluate, train_and_evaluate, group_k_fold_training, initialize_optimizer
+from train_eval2 import train, evaluate, train_and_evaluate, group_k_fold_training_non_cluster, initialize_optimizer, cluster_k_fold_training, second_k_fold, third_k_fold
+from train_eval2 import random_cluster_k_fold_training
 
 # Device configuration
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda:7" if torch.cuda.is_available() else "cpu")
 
 # Param limits
 
 limits = {
-    'uadj': (0, 0.3),
-    'mfmax': (0, 3.0),
-    'mfmin': (-1.0, 0.5),
+    'scf': (0.7, 1.6),
+    'uadj': (0.05, 0.2),
+    'mfmax': (0.6, 2.5),
+    'mfmin': (0.05, 0.59),
     'tipm': (0.1, 1.0),
-    'nmf': (0, 0.7),
-    'plwhc': (0, 0.5),
+    #'nmf': (0.05, 0.30),
+    'plwhc': (0, 0.4),
     'pxtemp1': (-3, 0),
     'pxtemp2': (0, 3),
 }
@@ -37,7 +39,9 @@ limits = {
 # Metadata
 
 stations = pd.read_csv('snotel_locations.csv')
-selected_sites = pd.read_csv('../selected_sites.csv')
+selected_sites = pd.read_csv('clusters.csv')
+
+
 
 
 STATION_METADATA = {} 
@@ -51,19 +55,37 @@ for _, row in stations.iterrows():
 
 train_basins = selected_sites['site_id'].to_list()
 
+basins_to_exclude = pd.read_csv('train_basins.csv')['basin'].to_list()
+
 # filter train basins to only include those existing in the folder with the data
 
-train_basins = [basin for basin in train_basins if os.path.exists(f'../data/{basin}.zarr')]
+train_basins = [basin for basin in train_basins if os.path.exists(f'../data/snotel_raw/{basin}.zarr')]
+train_basins = [basin for basin in train_basins if basin not in basins_to_exclude]
 
 # count the number of basins with 'AK' in the name, and exclude ALASKA basins
 
 train_basins = [basin for basin in train_basins if 'AK' not in basin]
 
+
+valid_basins = []
+
+for basin in train_basins:
+    data_basin = xr.open_zarr(f'../data/snotel_raw/{basin}.zarr').to_dataframe()
+    data_basin = data_basin.dropna()
+    if data_basin['PRCPSA'].shape[0] > 365 * 7:
+        valid_basins.append(basin)
+    elif basin == '618_CO_SNTL':
+        print("Excluding basin 618_CO_SNTL due to insufficient data.")
+    else:
+        print(f"Excluding basin {basin} due to insufficient data.")
+
+train_basins = valid_basins
+
 sequence_length = 365
 batch_size = 1024
 hidden_size = 64
 epochs = 20
-learning_rate = 0.001
+learning_rate = 0.0001
 
 ''' training conditions for the model are
    - sequence length of 365 days
@@ -88,11 +110,11 @@ ds_train = SnotelDataset(basins=train_basins,
 
 model = ParameterLSTM(input_size=ds_train.x.shape[-1], 
                       hidden_size=hidden_size, 
-                      output_size=8).to('cuda') # outputs 8 parameters
+                      output_size=8).to('cuda:7') # outputs 8 parameters
 
 snow_component = SNOW17Diff().forward
 snow_17 = torch.vmap(snow_component, 
-                     in_dims=(0, 0, 0, None, None, None, None, 0, None, 0, 0, 0, 0, 0, 0, 0)) # the snow model outputs the snow water equivalent
+                     in_dims=(0, 0, 0, None, None, None, 0, 0, None, 0, 0, 0, None, 0, 0, 0)) # the snow model outputs the snow water equivalent
 
 optimizer = Adam(model.parameters(), lr=learning_rate) 
 
@@ -108,38 +130,23 @@ optimizer = Adam(model.parameters(), lr=learning_rate)
 #                             val_loader=val_loader,
 #                             device=device)
 
-# results = group_k_fold_training(
-#     ParameterLSTM,
-#     ds_train, 
-#     snow_17,
-#     epochs=10,
-#     optimizer_fn=initialize_optimizer,
-#     k_folds=10,
-#     batch_size=1024,
-#     save_path="../experiment_states",
-#     device="cuda",
-#     model_args={'input_size': ds_train.x.shape[-1], 
-#                 'hidden_size': 64, 
-#                 'output_size': 8},
-#     experiment_name='experiment_1',
-#     limits=limits,
-# )
-
-
-results = group_k_fold_training(
+results, results_dir = random_cluster_k_fold_training(
     model_class=ParameterLSTM,
-    dataset=ds_train, 
+    dataset=ds_train,
     snow_model=snow_17,
     epochs=10,
     optimizer_fn=initialize_optimizer,
-    k_folds=5, 
-    batch_size=1024,
-    save_path="../experiment_states_refined",
-    device="cuda",
+    batch_size=512,
+    save_path="../random_grouping_for_spatial_holdouts_2_",
+    device="cuda:7",
     model_args={'input_size': ds_train.x.shape[-1], 
                 'hidden_size': 64, 
                 'output_size': 8},
-    experiment_name='experiment_1',
     limits=limits,
-    pred_length=15  # Make sure to pass your prediction length
+    early_stopping=True,
+    patience=10,
+    min_delta=1e-5,
+    specific_fold=None,
+    pred_length=15, 
+    experiment_name="random_grouping_for_spatial_holdouts_2"
 )

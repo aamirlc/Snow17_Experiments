@@ -12,7 +12,7 @@ from src.snow17 import snow17
 from src.utils import nse 
 
 
-# TODO Gapfill all data -- done sort of 
+# TODO Gapfill all ds -- done sort of 
 # TODO remove all the unnecessary parameters from src/snow17.py
 # TODO gitignore manage
 # TODO Plot the change in RMSE vs iterations -- not needed 
@@ -26,19 +26,19 @@ class SpotSetup(object):
 
     #TODO Try to find better bounds
 
-    scf = Uniform(low=0.1, high=2)
-    mfmax = Uniform(low=0.1, high=1.5)
-    mfmin = Uniform(low=0.01, high=1.0)
-    #uadj = 0.04 set constant
-    nmf = Uniform(low=0.1, high=0.5)
-    tipm = Uniform(low=0.01, high=1.0) # Anderson 2006
-    plwhc = Uniform(low=0.01, high=0.4) # Anderson 2006
+    scf = Uniform(low=0.7, high=1.6)
+    mfmax = Uniform(low=0.6, high=2.5)
+    mfmin = Uniform(low=0.05, high=0.59)
+    uadj = Uniform(low=0.05, high=0.20) # Anderson 2006
+    #nmf = Uniform(low=0.05, high=0.30) # set to 0.15 NOAA guide plus anderson 
+    tipm = Uniform(low=0.1, high=1.0) # Anderson 2006 # set to 0.1 for now, minor params
+    plwhc = Uniform(low=0, high=0.4) # Anderson 2006
     # pxtemp = Uniform(low=0, high=2) this thing is not needed
-    #mbase = 1.0 set constant # this was done afterwards (for the hybrid models only) - need to fix that
-    pxtemp1 = Uniform(low=-2, high=1)
-    pxtemp2 = Uniform(low=1, high=2)
+    #mbase = 0.0 set constant # this was done afterwards (for the hybrid models only) - need to fix that
+    pxtemp1 = Uniform(low=-3, high=0)
+    pxtemp2 = Uniform(low=0, high=3)
     
-    def __init__(self, zarr_path, latitude, elevation, obj_func=None, split_ratio=0.8):
+    def __init__(self, zarr_path, latitude, elevation, obj_func=None, split_ratio=0.6):
         
         self.obj_func = obj_func
         self.latitude = latitude
@@ -62,16 +62,32 @@ class SpotSetup(object):
 
         data_length = len(self.date)
         split_index = int(data_length * self.split_ratio)
+        test_index = int(data_length * (self.split_ratio + (1 - self.split_ratio) / 2))
 
-        self.cal_date = self.date[:split_index]
-        self.cal_pr = self.pr[:split_index]
-        self.cal_tair = self.tair[:split_index]
-        self.cal_true_obs = self.true_obs[:split_index]
+        self.train_date = self.date[:split_index]
+        self.train_pr = self.pr[:split_index]
+        self.train_tair = self.tair[:split_index]
+        self.train_true_obs = self.true_obs[:split_index]
 
-        self.val_date = self.date[split_index:]
-        self.val_pr = self.pr[split_index:]
-        self.val_tair = self.tair[split_index:]
-        self.val_true_obs = self.true_obs[split_index:]
+        self.val_date = self.date[split_index:test_index]
+        self.val_pr = self.pr[split_index:test_index]
+        self.val_tair = self.tair[split_index:test_index]
+        self.val_true_obs = self.true_obs[split_index:test_index]
+
+        self.test_date = self.date[test_index:]
+        self.test_pr = self.pr[test_index:]
+        self.test_tair = self.tair[test_index:]
+        self.test_true_obs = self.true_obs[test_index:]
+
+        # self.cal_date = self.date[:split_index]
+        # self.cal_pr = self.pr[:split_index]
+        # self.cal_tair = self.tair[:split_index]
+        # self.cal_true_obs = self.true_obs[:split_index]
+
+        # self.val_date = self.date[split_index:]
+        # self.val_pr = self.pr[split_index:]
+        # self.val_tair = self.tair[split_index:]
+        # self.val_true_obs = self.true_obs[split_index:]
 
 
     def simulation(self, x, validation=False):
@@ -79,23 +95,25 @@ class SpotSetup(object):
         """Snow 17 simulation run"""
 
         if validation:
-            date, pr, tair = self.val_date, self.val_pr, self.val_tair
+            date, pr, tair = self.test_date, self.test_pr, self.test_tair
         else:
             date, pr, tair = self.cal_date, self.cal_pr, self.cal_tair
 
-        scf, mfmax, mfmin, nmf, tipm, plwhc, pxtemp1, pxtemp2 = x
+        # scf, uadj, mfmax, mfmin, nmf, tipm, plwhc, pxtemp1, pxtemp2 = x
+
+        scf, uadj, mfmax, mfmin, tipm, plwhc, pxtemp1, pxtemp2 = x
         swe, out = snow17(date, pr, tair, lat=self.latitude, elevation=self.elevation, dt=
-                          24, scf=scf,
-                          uadj=0.04, mbase=1, mfmax=mfmax, mfmin=mfmin, tipm=tipm, nmf=nmf,
+                          24, uadj=uadj,
+                          scf=scf, mbase=0, mfmax=mfmax, mfmin=mfmin, tipm=tipm, nmf=0.15,
                           plwhc=plwhc, pxtemp1=pxtemp1, pxtemp2=pxtemp2)
 
-        return swe[366*2:]
+        return swe
 
     def evaluation(self, validation=False):
 
         """ Observations """
 
-        return self.val_true_obs[366*2:] if validation else self.cal_true_obs[366*2:]
+        return self.test_true_obs if validation else self.cal_true_obs
 
     def objectivefunction(self, simulation, evaluation, params=None):
 
@@ -155,16 +173,16 @@ def main(zarr_path, reps, split_ratio, savefig=False):
     sim_cal = setup.simulation(opt_pars)
     obs_cal = setup.evaluation(validation=False)
 
-    sim_val = setup.simulation(opt_pars, validation=True) 
-    obs_val = setup.evaluation(validation=True)
+    sim_test = setup.simulation(opt_pars, validation=True) 
+    obs_test = setup.evaluation(validation=True)
 
-    metric = nse(obs_val, sim_val)
+    metric = nse(obs_test, sim_test)
     cal_metric = nse(obs_cal, sim_cal)
 
     print(f'\nCalibration NSE: {cal_metric:.4f}\nValidation NSE: {metric:.4f}')
 
     if savefig:
-        plot_results(sim_cal, obs_cal, sim_val, obs_val, setup.cal_date[366*2:], setup.val_date[366*2:], zarr_path)
+        plot_results(sim_cal, obs_cal, sim_test, obs_test, setup.cal_date, setup.test_date, zarr_path)
     else: 
         pass
 
