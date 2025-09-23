@@ -165,8 +165,19 @@ cython_debug/
 *.zarr
 *.png 
 *.csv
+*.pth
+*.json
 
 /.vscode
 /.DS_Store
 /data
+/k_means_results_plots
+/random_grouping_for_spatial_holdouts
+/random_grouping_for_spatial_holdouts_2_
+/2_rest_unused_stuff
+/3_backup_data
+
+./hybrid_snow_modeling_paper/hybrid_model/training_mc_lstm.py
+./hybrid_snow_modeling_paper/hybrid_model/mc_lstm_dataset.py
+./hybrid_snow_modeling_paper/hybrid_model/mc.py
 
