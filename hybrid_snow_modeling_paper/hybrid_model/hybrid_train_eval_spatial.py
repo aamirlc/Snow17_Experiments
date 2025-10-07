@@ -1,3 +1,4 @@
+import os
 import torch
 import numpy as np
 import pandas as pd
@@ -13,8 +14,12 @@ from torch.utils.data import DataLoader
 from sklearn.model_selection import KFold, train_test_split
 
 from utils import get_julian_day
+import pickle
 
 from temporal_dataset import TemporalSnotelDataset
+from datetime import datetime
+
+from matplotlib import pyplot as plt
 
 
 def train(model, 
@@ -77,6 +82,9 @@ def train(model,
         loss = F.mse_loss(oo, y_pred[:, -pred_length:]) # 30 days
 
         loss.backward()
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+
         optimizer.step()
 
         loss_avg += loss.item()
@@ -196,161 +204,101 @@ def train_and_evaluate(model,
     return history
 
 def initialize_optimizer(model):
-    return Adam(model.parameters(), lr=0.0001)
+    return Adam(model.parameters(), lr=0.001)
 
-
-def group_k_fold_training_non_cluster(
-    model_class,         # LSTM
-    dataset,             # PyTorch dataset
-    snow_model,          # Differentiable Snow-17 model
-    epochs,              # epochs for training 
-    optimizer_fn,        # Function to initialize optimizer
-    k_folds=5,           # Number of folds to ensure all sites are used as test once
+def randomized_cluster_spatial_holdout(
+    model_class,
+    dataset_class, 
+    cluster_assignments,
+    snow_model,
+    epochs,
+    optimizer_fn,
     batch_size=1024,
     save_path="../experiment_states",
     device="cuda:7",
-    limits=None,         # Parameter limits
-    model_args=None,     # Model initialization arguments
-    experiment_name="experiment",
-    pred_length=15       # Prediction length parameter
+    limits=None,
+    model_args=None,
+    experiment_name="spatial_holdout",
+    pred_length=15,
+    early_stopping_patience=3,
+    min_delta=1e-6,
+    STATION_METADATA=None
 ):
     """
-    Implements group k-fold cross-validation to ensure all sites are used for testing exactly once.
-    Uses a 60/20/20 train/validation/test split.
-    Tracks and saves performance metrics for each fold and epoch.
+    Cluster-based spatial holdout cross-validation.
+    Trains one model per cluster, using that cluster as test set.
     """
-    import os
-    import pandas as pd
-    import numpy as np
-    import torch
-    from torch.utils.data import DataLoader
-    import matplotlib.pyplot as plt
-    from sklearn.model_selection import GroupKFold
     
-    # Create save directory if it doesn't exist
     os.makedirs(save_path, exist_ok=True)
     
-    # Get all unique sites
-    unique_sites = dataset.basins
-    n_sites = len(unique_sites)
+    # Get all unique clusters
+    unique_clusters = sorted(cluster_assignments['cluster'].unique())
+    print(f"Training on {len(unique_clusters)} clusters: {unique_clusters}")
     
-    # Prepare for group k-fold
-    # Using GroupKFold to ensure each site appears in the test set exactly once
-    gkf = GroupKFold(n_splits=k_folds)
+    results_all = []
     
-    # Create a mapping of indices to site names for easier tracking
-    site_indices = np.arange(n_sites)
-    
-    # Dictionary to store results
-    results = {
-        'fold': [],
-        'train_sites': [],
-        'val_sites': [],
-        'test_sites': [],
-        'epoch_train_loss': [],
-        'epoch_val_loss': [],
-        'best_epoch': [],
-        'best_val_loss': [],
-        'best_train_loss': []
-    }
-    
-    # Prepare a DataFrame to save all site allocations
-    all_allocations = pd.DataFrame({
-        'site': unique_sites,
-        'fold': -1,            # Will be filled with fold number
-        'split': 'none'        # Will be filled with 'train', 'val', or 'test'
-    })
-    
-    for fold, (train_val_idx, test_idx) in enumerate(gkf.split(site_indices, groups=site_indices)):
-        print(f"\n{'='*50}")
-        print(f"Fold {fold + 1}/{k_folds}")
-        print(f"{'='*50}")
+    for test_cluster in unique_clusters:
+        exp_name = f"{experiment_name}_test_cluster{test_cluster}"
         
-        # Extract test sites for this fold
-        test_sites = [unique_sites[i] for i in test_idx]
-        train_val_sites = [unique_sites[i] for i in train_val_idx]
+        print(f"\n{'='*60}")
+        print(f"Training with cluster {test_cluster} as test")
+        print(f"{'='*60}")
         
-        # Split train_val into train (75%) and validation (25%) to achieve 60/20/20 overall
-        n_val = len(train_val_sites) // 4  # 25% of 80% = 20% overall
+        test_sites = cluster_assignments[cluster_assignments['cluster'] == test_cluster]['site_id'].tolist()
+        train_all_sites = cluster_assignments[cluster_assignments['cluster'] != test_cluster]['site_id'].tolist()
         
-        # To ensure reproducibility, sort first then split
-        train_val_sites.sort()
-        val_sites = train_val_sites[:n_val]
-        train_sites = train_val_sites[n_val:]
+        np.random.seed(42)
+        np.random.shuffle(train_all_sites)
+        n_val = len(train_all_sites) // 5
+        val_sites = train_all_sites[:n_val]
+        train_sites = train_all_sites[n_val:]
         
-        # Update the allocations DataFrame
-        for site in unique_sites:
-            if site in test_sites:
-                all_allocations.loc[all_allocations['site'] == site, ['fold', 'split']] = [fold, 'test']
-            elif site in val_sites:
-                all_allocations.loc[all_allocations['site'] == site, ['fold', 'split']] = [fold, 'val']
-            elif site in train_sites:
-                all_allocations.loc[all_allocations['site'] == site, ['fold', 'split']] = [fold, 'train']
+        print(f"Train: {len(train_sites)}, Val: {len(val_sites)}, Test: {len(test_sites)}")
         
-        max_length = max(len(train_sites), len(val_sites), len(test_sites))
-
-        # Create DataFrames with lists of equal length
-        fold_allocations = pd.DataFrame({
-            'train_sites': train_sites + [None] * (max_length - len(train_sites)),
-            'val_sites': val_sites + [None] * (max_length - len(val_sites)),
-            'test_sites': test_sites + [None] * (max_length - len(test_sites))
-        })
-        
-        fold_allocations.to_csv(f"{save_path}/{experiment_name}_fold_{fold}_sites.csv", index=False)
-        
-        print(f"Train: {len(train_sites)} sites, Val: {len(val_sites)} sites, Test: {len(test_sites)} sites")
-        
-        # Create datasets for each split
-        train_dataset = type(dataset)(
+        train_dataset = dataset_class(
             basins=train_sites,
-            seq_length=dataset.seq_length,
+            seq_length=365,
             period='train',
-            stride=dataset.stride,
-            pred_length=dataset.pred_length,
-            train_ratio=dataset.train_ratio,
-            metadata=dataset.metadata
+            stride=5,
+            pred_length=pred_length,
+            train_ratio=1.0,
+            metadata=STATION_METADATA
         )
         
-        val_dataset = type(dataset)(
+        val_dataset = dataset_class(
             basins=val_sites,
-            seq_length=dataset.seq_length,
-            period='train',  # Using train period since custom splitting is done by sites
-            stride=dataset.stride,
-            pred_length=dataset.pred_length,
-            train_ratio=dataset.train_ratio,
-            metadata=dataset.metadata
+            seq_length=365,
+            period='train',
+            stride=5,
+            pred_length=pred_length,
+            train_ratio=1.0,
+            metadata=STATION_METADATA
         )
         
-        test_dataset = type(dataset)(
+        test_dataset = dataset_class(
             basins=test_sites,
-            seq_length=dataset.seq_length,
-            period='train',  # Using train period since custom splitting is done by sites
-            stride=dataset.stride,
-            pred_length=dataset.pred_length,
-            train_ratio=dataset.train_ratio,
-            metadata=dataset.metadata
+            seq_length=365,
+            period='train',
+            stride=5,
+            pred_length=pred_length,
+            train_ratio=1.0,
+            metadata=STATION_METADATA
         )
         
-        # Create data loaders
         train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
         val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
         test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
         
-        # Initialize model and optimizer
         model = model_class(**model_args).to(device)
         optimizer = optimizer_fn(model)
         
-        # Track losses for each epoch
         train_losses = []
         val_losses = []
-        
         best_val_loss = float('inf')
-        best_train_loss = float('inf')
         best_epoch = -1
+        patience_counter = 0
         
-        # Training loop
         for epoch in range(epochs):
-            # Train
             train_loss = train(
                 model=model,
                 optimizer=optimizer,
@@ -362,7 +310,6 @@ def group_k_fold_training_non_cluster(
             )
             train_losses.append(train_loss)
             
-            # Validate
             val_loss, _, _, _, _ = evaluate(
                 model=model,
                 optimizer=optimizer,
@@ -374,44 +321,30 @@ def group_k_fold_training_non_cluster(
             )
             val_losses.append(val_loss)
             
-            print(f"Epoch {epoch+1}/{epochs} - Train Loss: {train_loss:.6f}, Val Loss: {val_loss:.6f}")
+            if epoch % 20 == 0 or epoch < 5:
+                print(f"  Epoch {epoch+1}: Train {train_loss:.6f}, Val {val_loss:.6f}")
             
-            # Save model if it's the best so far (using a combination of train and val loss)
-            # This strategy helps avoid overfitting while ensuring the model performs well on training data
-            combined_metric = val_loss * 0.7 + train_loss * 0.3  # Weighted combination
-            best_combined_metric = best_val_loss * 0.7 + best_train_loss * 0.3
-            
-            if combined_metric < best_combined_metric:
+            if val_loss < best_val_loss - min_delta:
                 best_val_loss = val_loss
-                best_train_loss = train_loss
                 best_epoch = epoch
+                patience_counter = 0
                 
-                # Save best model for this fold
                 torch.save({
                     'epoch': epoch,
                     'model_state_dict': model.state_dict(),
-                    'optimizer_state_dict': optimizer.state_dict(),
                     'train_loss': train_loss,
                     'val_loss': val_loss,
-                }, f"{save_path}/{experiment_name}_fold_{fold}_best.pth")
-                
-                print(f"Saved best model at epoch {epoch+1} with val_loss: {val_loss:.6f}, train_loss: {train_loss:.6f}")
+                }, f"{save_path}/{exp_name}_best.pth")
+            else:
+                patience_counter += 1
+                if patience_counter >= early_stopping_patience:
+                    print(f"  Early stopping at epoch {epoch+1}")
+                    break
         
-        # Save final model for this fold
-        torch.save({
-            'epoch': epochs - 1,
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'train_loss': train_losses[-1],
-            'val_loss': val_losses[-1],
-        }, f"{save_path}/{experiment_name}_fold_{fold}_final.pth")
-        
-        # Evaluate best model on test set
-        # First load the best model
-        checkpoint = torch.load(f"{save_path}/{experiment_name}_fold_{fold}_best.pth")
+        checkpoint = torch.load(f"{save_path}/{exp_name}_best.pth")
         model.load_state_dict(checkpoint['model_state_dict'])
         
-        test_loss, test_obs, test_preds, test_dates = evaluate(
+        test_loss, test_obs, test_preds, test_dates, test_params = evaluate(
             model=model,
             optimizer=optimizer,
             dataloader=test_loader,
@@ -421,81 +354,49 @@ def group_k_fold_training_non_cluster(
             device=device
         )
         
-        print(f"Test Loss for Fold {fold+1}: {test_loss:.6f}")
+        print(f"  Test Loss: {test_loss:.6f}")
         
-        # Save test predictions for later analysis
-        # Save test predictions for later analysis
-        # Instead of trying to save test_dates directly in the .npz file
-        np.savez(
-            f"{save_path}/{experiment_name}_fold_{fold}_test_results.npz",
-            obs=test_obs,
-            preds=test_preds
-            # Remove dates from here
-        )
-
-        # Save dates separately using pickle (which can handle complex structures)
-        import pickle
-        with open(f"{save_path}/{experiment_name}_fold_{fold}_test_dates.pkl", 'wb') as f:
+        np.savez(f"{save_path}/{exp_name}_test_results.npz",
+                obs=test_obs, preds=test_preds, test_loss=test_loss)
+        
+        with open(f"{save_path}/{exp_name}_test_dates.pkl", 'wb') as f:
             pickle.dump(test_dates, f)
+        with open(f"{save_path}/{exp_name}_test_params.pkl", 'wb') as f:
+            pickle.dump(test_params, f)
         
-        # Plot and save training curves
         plt.figure(figsize=(10, 6))
-        plt.plot(range(1, epochs+1), train_losses, label='Train Loss')
-        plt.plot(range(1, epochs+1), val_losses, label='Validation Loss')
-        plt.axvline(x=best_epoch+1, color='r', linestyle='--', label=f'Best Model (Epoch {best_epoch+1})')
+        plt.plot(train_losses, label='Train', linewidth=2)
+        plt.plot(val_losses, label='Val', linewidth=2)
+        plt.axvline(x=best_epoch, color='r', linestyle='--', alpha=0.7)
         plt.xlabel('Epoch')
         plt.ylabel('Loss')
-        plt.title(f'Fold {fold+1} Training and Validation Loss')
+        plt.title(f'{exp_name}')
         plt.legend()
-        plt.grid(True)
-        plt.savefig(f"{save_path}/{experiment_name}_fold_{fold}_loss_curve.png")
+        plt.grid(alpha=0.3)
+        plt.savefig(f"{save_path}/{exp_name}_curves.png", dpi=150)
         plt.close()
         
-        # Store results for this fold
-        results['fold'].append(fold)
-        results['train_sites'].append(train_sites)
-        results['val_sites'].append(val_sites)
-        results['test_sites'].append(test_sites)
-        results['epoch_train_loss'].append(train_losses)
-        results['epoch_val_loss'].append(val_losses)
-        results['best_epoch'].append(best_epoch)
-        results['best_val_loss'].append(best_val_loss)
-        results['best_train_loss'].append(best_train_loss)
+        results_all.append({
+            'test_cluster': test_cluster,
+            'test_loss': test_loss,
+            'best_val_loss': best_val_loss,
+            'best_epoch': best_epoch,
+            'total_epochs': len(train_losses),
+            'n_test_sites': len(test_sites)
+        })
     
-    # Save all site allocations
-    all_allocations.to_csv(f"{save_path}/{experiment_name}_all_site_allocations.csv", index=False)
+    summary_df = pd.DataFrame(results_all)
+    summary_df.to_csv(f"{save_path}/{experiment_name}_all_results.csv", index=False)
     
-    # Save overall results summary
-    summary = pd.DataFrame({
-        'fold': results['fold'],
-        'best_epoch': results['best_epoch'],
-        'best_train_loss': results['best_train_loss'],
-        'best_val_loss': results['best_val_loss'],
-        'n_train_sites': [len(sites) for sites in results['train_sites']],
-        'n_val_sites': [len(sites) for sites in results['val_sites']],
-        'n_test_sites': [len(sites) for sites in results['test_sites']]
-    })
-    summary.to_csv(f"{save_path}/{experiment_name}_summary.csv", index=False)
+    print(f"\n{'='*60}")
+    print("SUMMARY")
+    print(f"{'='*60}")
+    print(f"Average test loss: {summary_df['test_loss'].mean():.6f}")
+    for cluster in unique_clusters:
+        cluster_loss = summary_df[summary_df['test_cluster']==cluster]['test_loss'].values[0]
+        print(f"Cluster {cluster} as test: {cluster_loss:.6f}")
     
-    # Plot overall performance across folds
-    plt.figure(figsize=(12, 6))
-    x = range(1, k_folds+1)
-    plt.bar(x, summary['best_train_loss'], width=0.4, label='Best Train Loss', alpha=0.7)
-    plt.bar([i+0.4 for i in x], summary['best_val_loss'], width=0.4, label='Best Val Loss', alpha=0.7)
-    plt.xlabel('Fold')
-    plt.ylabel('Loss')
-    plt.title(f'{experiment_name} - Performance Across {k_folds} Folds')
-    plt.xticks([i+0.2 for i in x], [f'Fold {i}' for i in x])
-    plt.legend()
-    plt.grid(True, axis='y')
-    plt.savefig(f"{save_path}/{experiment_name}_fold_comparison.png")
-    plt.close()
-    
-    print(f"\nCross-Validation Complete")
-    print(f"Average Best Train Loss: {summary['best_train_loss'].mean():.6f}")
-    print(f"Average Best Validation Loss: {summary['best_val_loss'].mean():.6f}")
-    
-    return results
+    return results_all
 
 def temporal_site_individual_training(
     model_class,
@@ -510,27 +411,12 @@ def temporal_site_individual_training(
     model_args=None,
     experiment_name="temporal_individual",
     pred_length=15,
-    temporal_split=(0.6, 0.2, 0.2),  # train, val, test ratios
+    temporal_split=(0.7, 0.15, 0.15),  # train, val, test ratios
     early_stopping_patience=15,  # Stop if no improvement for 15 epochs
     min_delta=1e-6  # Minimum change to qualify as improvement
 ):
-    """
-    Train individual models for each site using temporal splitting.
-    Each site gets its own model trained on 60% of its temporal data,
-    validated on 20%, and tested on the remaining 20%.
-    
-    Added early stopping with configurable patience to prevent overfitting.
-    """
-    import os
-    import pandas as pd
-    import numpy as np
-    import torch
-    from torch.utils.data import DataLoader
-    import matplotlib.pyplot as plt
-    from datetime import datetime
-    import json
-    import pickle
-    
+
+
     # Validate temporal split
     if abs(sum(temporal_split) - 1.0) > 1e-6:
         raise ValueError(f"Temporal split ratios must sum to 1.0, got {sum(temporal_split)}")
@@ -552,7 +438,7 @@ def temporal_site_individual_training(
     
     print(f"Training individual models for {n_sites} sites")
     
-    # Results storage
+    # Results
     results = {
         'site_id': [],
         'best_epoch': [],
@@ -570,7 +456,7 @@ def temporal_site_individual_training(
         print(f"{'='*60}")
         
         try:
-            # Create individual datasets for this site with temporal splitting
+            # Create individual datasets 
             train_dataset = TemporalSnotelDataset(
                 basins=[site_id],
                 path=dataset.path,
@@ -618,10 +504,10 @@ def temporal_site_individual_training(
             
             # Skip sites with insufficient data
             if len(train_dataset) == 0 or len(val_dataset) == 0 or len(test_dataset) == 0:
-                print(f"⚠️  Skipping site {site_id} - insufficient data after temporal split")
+                print(f"Skipping site {site_id} - insufficient data after temporal split")
                 continue
             
-            # Create data loaders
+            # dataloaders for train, val, and test
             train_loader = DataLoader(train_dataset, batch_size=min(batch_size, len(train_dataset)), shuffle=True)
             val_loader = DataLoader(val_dataset, batch_size=min(batch_size, len(val_dataset)), shuffle=False)
             test_loader = DataLoader(test_dataset, batch_size=min(batch_size, len(test_dataset)), shuffle=False)
@@ -630,7 +516,7 @@ def temporal_site_individual_training(
             model = model_class(**model_args).to(device)
             optimizer = optimizer_fn(model)
             
-            # Track losses for each epoch
+            # losses tracking
             train_losses = []
             val_losses = []
             
@@ -676,7 +562,7 @@ def temporal_site_individual_training(
                     best_val_loss = val_loss
                     best_train_loss = train_loss
                     best_epoch = epoch
-                    patience_counter = 0  # Reset patience counter
+                    patience_counter = 0  # the patience counter
                     
                     # Save best model for this site
                     torch.save({
@@ -693,7 +579,7 @@ def temporal_site_individual_training(
                 else:
                     patience_counter += 1
                     if patience_counter >= early_stopping_patience:
-                        print(f"🛑 Early stopping triggered at epoch {epoch+1} (patience: {early_stopping_patience})")
+                        print(f"Early stopping triggered at epoch {epoch+1} (patience: {early_stopping_patience})")
                         stopped_early = True
                         break
             
@@ -731,7 +617,7 @@ def temporal_site_individual_training(
             )
             
             early_stop_msg = " (Early Stopped)" if stopped_early else ""
-            print(f"✓ Test Loss for Site {site_id}: {test_loss:.6f}{early_stop_msg}")
+            print(f"Test Loss for Site {site_id}: {test_loss:.6f}{early_stop_msg}")
             
             # Save test predictions and results
             np.savez(
@@ -747,7 +633,7 @@ def temporal_site_individual_training(
             with open(f"{results_dir}/site_{site_id}_test_params.pkl", 'wb') as f:
                 pickle.dump(test_params, f)
             
-            # Plot and save training curves
+            # Loss curves
             plt.figure(figsize=(12, 8))
             plt.subplot(2, 1, 1)
             plt.plot(range(1, len(train_losses)+1), train_losses, label='Train Loss', linewidth=2)
@@ -788,7 +674,7 @@ def temporal_site_individual_training(
             results['total_epochs'].append(len(train_losses))
             
         except Exception as e:
-            print(f"❌ Error processing site {site_id}: {str(e)}")
+            print(f"Error processing site {site_id}: {str(e)}")
             continue
     
     # Save overall results summary
@@ -839,3 +725,220 @@ def temporal_site_individual_training(
         print(f"Worst performing site: {summary.loc[summary['test_loss'].idxmax(), 'site_id']} (Loss: {summary['test_loss'].max():.6f})")
     
     return results, results_dir
+
+# this was created to test a specific cluster that was struggling to train
+
+def test_cluster_from_csv(
+    model_class,
+    dataset_class,
+    cluster_csv_path,     
+    test_cluster,      
+    snow_model,
+    epochs,
+    optimizer_fn,
+    batch_size=1024,
+    save_path="../experiment_states",
+    device="cuda:7",
+    limits=None,
+    model_args=None,
+    experiment_name="csv_cluster_test",
+    pred_length=15,
+    early_stopping_patience=15,
+    min_delta=1e-6,
+    STATION_METADATA=None
+):
+    
+    os.makedirs(save_path, exist_ok=True)
+    
+    print(f"Loading cluster assignments from: {cluster_csv_path}")
+    print(f"Testing cluster {test_cluster} as holdout")
+    
+    # Load the cluster assignments from CSV
+    cluster_assignments = pd.read_csv(cluster_csv_path)
+    
+    exp_name = f"{experiment_name}_test_cluster{test_cluster}"
+    
+    # Split sites based on cluster assignments
+    test_sites = cluster_assignments[cluster_assignments['cluster'] == test_cluster]['site_id'].tolist()
+    # If clusters are 0 or 1, only use those for training (exclude test_cluster)
+    train_all_sites = cluster_assignments[
+        (cluster_assignments['cluster'] != test_cluster) & 
+        (cluster_assignments['cluster'].isin([0, 1, 3]))
+    ]['site_id'].tolist()
+    
+    # Split training sites into train/val (80/20)
+    np.random.seed(14)
+    np.random.shuffle(train_all_sites)
+    n_val = int(len(train_all_sites) * .2)
+    val_sites = train_all_sites[:n_val]     
+    train_sites = train_all_sites[n_val:]
+    
+    print(f"Train: {len(train_sites)} sites")
+    print(f"Val: {len(val_sites)} sites") 
+    print(f"Test: {len(test_sites)} sites")
+    
+    # Save site splits
+    max_length = max(len(train_sites), len(val_sites), len(test_sites))
+    splits_df = pd.DataFrame({
+        'train_sites': train_sites + [None] * (max_length - len(train_sites)),
+        'val_sites': val_sites + [None] * (max_length - len(val_sites)),
+        'test_sites': test_sites + [None] * (max_length - len(test_sites))
+    })
+    splits_df.to_csv(f"{save_path}/{exp_name}_site_splits.csv", index=False)
+    
+    # Create datasets
+    train_dataset = dataset_class(
+        basins=train_sites,
+        seq_length=365,
+        period='train',
+        stride=5,
+        pred_length=pred_length,
+        train_ratio=1.0,
+        metadata=STATION_METADATA
+    )
+    
+    val_dataset = dataset_class(
+        basins=val_sites,
+        seq_length=365,
+        period='train',
+        stride=5,
+        pred_length=pred_length,
+        train_ratio=1.0,
+        metadata=STATION_METADATA
+    )
+    
+    test_dataset = dataset_class(
+        basins=test_sites,
+        seq_length=365,
+        period='train',
+        stride=5,
+        pred_length=pred_length,
+        train_ratio=1.0,
+        metadata=STATION_METADATA
+    )
+    
+    # Create loaders
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+    
+    # Initialize model
+    model = model_class(**model_args).to(device)
+    optimizer = optimizer_fn(model)
+    
+    # Training tracking
+    train_losses = []
+    val_losses = []
+    best_val_loss = float('inf')
+    best_epoch = -1
+    patience_counter = 0
+    
+    print("Starting")
+    
+    # Training loop
+    for epoch in range(epochs):
+        # Train
+        train_loss = train(
+            model=model,
+            optimizer=optimizer,
+            dataloader=train_loader,
+            snow_model=snow_model,
+            parameter_limits=limits,
+            pred_length=pred_length,
+            device=device
+        )
+        train_losses.append(train_loss)
+        
+        # Validate
+        val_loss, _, _, _, _ = evaluate(
+            model=model,
+            optimizer=optimizer,
+            dataloader=val_loader,
+            snow_model=snow_model,
+            parameter_limits=limits,
+            pred_length=pred_length,
+            device=device
+        )
+        val_losses.append(val_loss)
+        
+        if epoch % 10 == 0 or epoch < 5:
+            print(f"Epoch {epoch+1}: Train {train_loss:.6f}, Val {val_loss:.6f}")
+        
+        # Early stopping check
+        if val_loss < best_val_loss - min_delta:
+            best_val_loss = val_loss
+            best_epoch = epoch
+            patience_counter = 0
+            
+            torch.save({
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'train_loss': train_loss,
+                'val_loss': val_loss,
+            }, f"{save_path}/{exp_name}_best.pth")
+            
+            print(f"Best model saved at epoch {epoch+1}! Val Loss: {val_loss:.6f}")
+            
+        else:
+            patience_counter += 1
+            if patience_counter >= early_stopping_patience:
+                print(f"Early stopping at epoch {epoch+1}")
+                break
+    
+    # Test evaluation
+    checkpoint = torch.load(f"{save_path}/{exp_name}_best.pth")
+    model.load_state_dict(checkpoint['model_state_dict'])
+    
+    test_loss, test_obs, test_preds, test_dates, test_params = evaluate(
+        model=model,
+        optimizer=optimizer,
+        dataloader=test_loader,
+        snow_model=snow_model,
+        parameter_limits=limits,
+        pred_length=pred_length,
+        device=device
+    )
+    
+    print(f"Test Loss: {test_loss:.6f}")
+    
+    # Save results
+    np.savez(f"{save_path}/{exp_name}_test_results.npz",
+            obs=test_obs, preds=test_preds, test_loss=test_loss)
+    
+    with open(f"{save_path}/{exp_name}_test_dates.pkl", 'wb') as f:
+        pickle.dump(test_dates, f)
+    with open(f"{save_path}/{exp_name}_test_params.pkl", 'wb') as f:
+        pickle.dump(test_params, f)
+    
+    # Loss curves
+    plt.figure(figsize=(10, 6))
+    plt.plot(train_losses, label='Train', linewidth=2)
+    plt.plot(val_losses, label='Val', linewidth=2)
+    plt.axvline(x=best_epoch, color='r', linestyle='--', alpha=0.7, label=f'Best (Epoch {best_epoch+1})')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.title(f'{exp_name} - Training Curves')
+    plt.legend()
+    plt.grid(alpha=0.3)
+    plt.savefig(f"{save_path}/{exp_name}_curves.png", dpi=150)
+    plt.close()
+    
+    # Save summary
+    results = {
+        'experiment_name': exp_name,
+        'test_cluster': test_cluster,
+        'n_train_sites': len(train_sites),
+        'n_val_sites': len(val_sites), 
+        'n_test_sites': len(test_sites),
+        'best_epoch': best_epoch,
+        'best_val_loss': best_val_loss,
+        'test_loss': test_loss,
+        'total_epochs': len(train_losses)
+    }
+    
+    summary_df = pd.DataFrame([results])
+    summary_df.to_csv(f"{save_path}/{exp_name}_summary.csv", index=False)
+    
+    print("Training complete!")
+    return results
+

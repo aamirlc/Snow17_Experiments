@@ -3,20 +3,18 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import xarray as xr
+
 import torch
 from torch.optim import Adam
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
-from sklearn.model_selection import KFold
-from sklearn.metrics import root_mean_squared_error, mean_absolute_error, r2_score
-
 from src.snotel_dataset import SnotelDataset
 from src.diff_snow17 import SNOW17Diff
 from src.lstm import ParameterLSTM
 from utils import get_julian_day, param_scaler # rn the param scaler is not used, but it will be used in the future
-from train_eval2 import train, evaluate, train_and_evaluate, group_k_fold_training_non_cluster, initialize_optimizer, cluster_k_fold_training, second_k_fold, third_k_fold
-from train_eval2 import random_cluster_k_fold_training
+from hybrid_train_eval_spatial import initialize_optimizer
+from hybrid_train_eval_spatial import randomized_cluster_spatial_holdout
 
 # Device configuration
 
@@ -39,9 +37,7 @@ limits = {
 # Metadata
 
 stations = pd.read_csv('snotel_locations.csv')
-selected_sites = pd.read_csv('clusters.csv')
-
-
+selected_sites = pd.read_csv('clusters.csv') 
 
 
 STATION_METADATA = {} 
@@ -57,7 +53,7 @@ train_basins = selected_sites['site_id'].to_list()
 
 basins_to_exclude = pd.read_csv('train_basins.csv')['basin'].to_list()
 
-# filter train basins to only include those existing in the folder with the data
+# Filter train basins to only include those existing in the folder with the data (the metadata has a lot more sites)
 
 train_basins = [basin for basin in train_basins if os.path.exists(f'../data/snotel_raw/{basin}.zarr')]
 train_basins = [basin for basin in train_basins if basin not in basins_to_exclude]
@@ -85,11 +81,10 @@ sequence_length = 365
 batch_size = 1024
 hidden_size = 64
 epochs = 20
-learning_rate = 0.0001
+learning_rate = 0.001
 
 ''' training conditions for the model are
    - sequence length of 365 days
-   - batch size of 1024
    - hidden size of 64
    - train_ratio of 1.0
    - val_ratio of 0.0
@@ -102,7 +97,7 @@ ds_train = SnotelDataset(basins=train_basins,
                          period='train',
                          stride=5, 
                          pred_length=15,
-                         train_ratio=1.0,  
+                         train_ratio=0.7,  
                          metadata=STATION_METADATA)
 
 # Snow model setup
@@ -120,33 +115,27 @@ optimizer = Adam(model.parameters(), lr=learning_rate)
 
 # training 
 
-# losses = train_and_evaluate(model, 
-#                             optimizer, 
-#                             train_loader,  
-#                             snow_17, 
-#                             limits, 
-#                             experiment_name=f'b{batch_size}_h{hidden_size}_lr{learning_rate}_reg{10}', 
-#                             num_epochs=epochs, 
-#                             val_loader=val_loader,
-#                             device=device)
+cluster_df = pd.read_csv('../random_grouping_for_spatial_holdouts_2_/random_cluster_cv_random_grouping_for_spatial_holdouts_2_20250919_075546/random_cluster_assignments.csv')  
 
-results, results_dir = random_cluster_k_fold_training(
+
+# Run 
+results = randomized_cluster_spatial_holdout(
     model_class=ParameterLSTM,
-    dataset=ds_train,
-    snow_model=snow_17,
-    epochs=10,
+    dataset_class=SnotelDataset,  
+    cluster_assignments=cluster_df,  
+    snow_model=snow_17,  
+    epochs=50,
     optimizer_fn=initialize_optimizer,
-    batch_size=512,
-    save_path="../random_grouping_for_spatial_holdouts_2_",
+    batch_size=1024,
+    save_path="../randomized_spatial_holdout_v2",
     device="cuda:7",
-    model_args={'input_size': ds_train.x.shape[-1], 
-                'hidden_size': 64, 
-                'output_size': 8},
-    limits=limits,
-    early_stopping=True,
-    patience=10,
-    min_delta=1e-5,
-    specific_fold=None,
-    pred_length=15, 
-    experiment_name="random_grouping_for_spatial_holdouts_2"
+    limits=limits, 
+    model_args={
+        'input_size': ds_train.x.shape[-1], 
+        'hidden_size': 64, 
+        'output_size': 8
+    },
+    experiment_name="hybrid_spatial_holdout",
+    pred_length=15,
+    STATION_METADATA=STATION_METADATA
 )
