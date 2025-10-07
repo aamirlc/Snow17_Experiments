@@ -242,12 +242,8 @@ def train_regional_lstm(basins, data_path='../data', num_epochs=150,
     
     return model, train_losses, val_losses, avg_test_loss
 
-# Example usage
 if __name__ == "__main__":
-    # Define your basins (station IDs)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    # Param limits
 
     limits = {
         'scf': (0.7, 1.6),
@@ -261,7 +257,6 @@ if __name__ == "__main__":
         'pxtemp2': (0, 3),
     }
 
-    # Metadata
 
     stations = pd.read_csv('snotel_locations.csv')
     selected_sites = pd.read_csv('clusters.csv')
@@ -296,7 +291,6 @@ if __name__ == "__main__":
     # for files in files_in_site_trained: 
     #     if files.endswith('best_model.pth'):
     #         trained_sites.append(files[5:-15])
-
 
     for basin in train_basins:
         data_basin = xr.open_zarr(f'../data/snotel_raw/{basin}.zarr').to_dataframe()

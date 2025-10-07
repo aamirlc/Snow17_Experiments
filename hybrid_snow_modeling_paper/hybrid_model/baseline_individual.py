@@ -60,17 +60,6 @@ def train_single_site_model(site_name, data_path='../data', num_epochs=100,
     """
     Train LSTM model for a single site.
     
-    Args:
-        site_name: Name of the site to train on
-        data_path: Path to data directory
-        num_epochs: Maximum number of epochs
-        batch_size: Batch size for training
-        learning_rate: Learning rate
-        early_stopping_patience: Patience for early stopping
-        device: Device to train on
-        hidden_size: Hidden size for LSTM
-        save_models: Whether to save the trained model
-    
     Returns:
         dict: Training results and metrics
     """
@@ -293,24 +282,7 @@ def train_all_sites(basins, data_path='../data', num_epochs=100,
                    batch_size=32, learning_rate=0.001, 
                    early_stopping_patience=20, hidden_size=64,
                    max_parallel_sites=None, save_models=True):
-    """
-    Train individual LSTM models for all sites.
-    
-    Args:
-        basins: List of site names to train
-        data_path: Path to data directory
-        num_epochs: Maximum epochs per site
-        batch_size: Batch size
-        learning_rate: Learning rate
-        early_stopping_patience: Early stopping patience
-        hidden_size: LSTM hidden size
-        max_parallel_sites: Maximum number of sites to train (None for all)
-        save_models: Whether to save trained models
-    
-    Returns:
-        dict: Results for all sites
-    """
-    
+
     device = torch.device("cuda:7" if torch.cuda.is_available() else "cpu")
     print(f"Training individual models for {len(basins)} sites")
     print(f"Using device: {device}")
@@ -452,28 +424,25 @@ def plot_training_summary(all_results):
     
     print("Training summary plot saved as 'site_training_summary.png'")
 
-# Example usage
 if __name__ == "__main__":
-    # Define your sites
-    basins = pd.read_csv('metrics_snow17.csv')['site'].tolist()  # Replace with your actual sites
+    basins = pd.read_csv('metrics_snow17.csv')['site'].tolist()  
     
-    # Train individual models for all sites
+
     training_results = train_all_sites(
         basins=basins,
         data_path='../data',
-        num_epochs=50,  # Reduce for testing
+        num_epochs=50,  
         batch_size=32,
         learning_rate=0.001,
         early_stopping_patience=15,
         hidden_size=64,
-        max_parallel_sites=None,  # Test with first 10 sites
+        max_parallel_sites=None,  
         save_models=True
     )
     
     print(f"\nTraining complete!")
     print(f"Successfully trained {len(training_results['successful_sites'])} models")
     
-    # Access individual results
     if len(training_results['results']) > 0:
         first_site = list(training_results['results'].keys())[0]
         first_result = training_results['results'][first_site]
