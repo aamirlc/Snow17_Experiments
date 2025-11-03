@@ -5,7 +5,7 @@ import pandas as pd
 import xarray as xr
 from torch.utils.data import Dataset
 
-DEVICE = torch.device("cuda:7" if torch.cuda.is_available() else "cpu")
+DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 def load_forcing(path):
     """Load forcing data from zarr file."""
@@ -26,13 +26,13 @@ def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=5, pred_leng
     in_org_new = np.zeros(((num_samples - seq_length) // stride + 1, seq_length, 2))  
     wteq_new = np.zeros(((num_samples - seq_length) // stride + 1, pred_length))  
 
-    for i, idx in enumerate(range(0, num_samples - seq_length - pred_length, stride)):
+    for i, idx in enumerate(range(0, num_samples - seq_length, stride)):
         x_new[i, :, :] = x[idx:idx + seq_length, :]
         dates_new[i, :] = date_array[idx:idx + seq_length, :]
         in_org_new[i, :] = in_org[idx:idx + seq_length, :]
         
-        y_slice = y[idx + seq_length:idx + seq_length + pred_length, 0]  
-        wteq_slice = wteq[idx + seq_length:idx + seq_length + pred_length, 0]  
+        y_slice = y[idx + seq_length - pred_length:idx + seq_length, 0]  
+        wteq_slice = wteq[idx + seq_length - pred_length:idx + seq_length, 0]  
 
         if len(y_slice) < pred_length:
             y_new[i, :len(y_slice)] = y_slice
@@ -42,29 +42,6 @@ def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=5, pred_leng
             wteq_new[i, :] = wteq_slice
 
     return x_new, y_new, dates_new, in_org_new, wteq_new
-
-# def reshape_data(x, y, seq_length, date_array, in_org, wteq):
-#     """
-#     Reshaping matrix data into sample shape for LSTM training.
-#     """
-#     num_samples, num_features = x.shape
-
-#     x_new = np.zeros((num_samples - seq_length + 1, seq_length, num_features))
-#     y_new = np.zeros((num_samples - seq_length + 1, 1)) 
-#     dates_new = np.zeros((num_samples - seq_length + 1, seq_length, 1)) # figure out a better way to do this
-#     in_org_new = np.zeros((num_samples - seq_length + 1, seq_length, 2)) # figure out a better way to do this
-#     wteq_new = np.zeros((num_samples - seq_length + 1, 1)) 
-
-#     for i in range(0, x_new.shape[0]):
-#         x_new[i, :, :num_features] = x[i:i + seq_length, :]
-#         dates_new[i, :] = date_array[i:i + seq_length, :]
-#         in_org_new[i, :] = in_org[i:i + seq_length, :]
-#         y_slice = y[i + seq_length - 1, 0]
-#         wteq_slice = wteq[i + seq_length - 1, 0]
-#         y_new[i, :] = y_slice
-#         wteq_new[i, :] = wteq_slice
-
-#     return x_new, y_new, dates_new, in_org_new, wteq_new
 
 class SnotelDataset(Dataset):
     """Snotel dataset for training LSTM model."""
@@ -117,9 +94,26 @@ class SnotelDataset(Dataset):
 
         all_x, all_y, all_station_ids, all_date_array, all_in_org, all_wteq, all_statics = [], [], [], [], [], [], []
 
+        # Compute global normalization statistics if not provided
+        if self.means is None or self.stds is None:
+            all_train_data = []
+            for basin in self.basins:
+                file_path = os.path.join(f'{self.path}/snotel_raw/{basin}.zarr')
+                df = load_forcing(file_path)
+                
+                # Use training portion only for computing stats
+                total_len = len(df)
+                train_len = int(total_len * self.train_ratio)
+                all_train_data.append(df.iloc[:train_len])
+            
+            # Compute global statistics from all training data
+            combined_df = pd.concat(all_train_data, ignore_index=True)
+            self.means = combined_df.mean()
+            self.stds = combined_df.std()
+
         for station_id, basin in enumerate(self.basins):
             # Load data for each basin
-            file_path = os.path.join(f'{self.path}/snotel_raw/{basin}.zarr') # TODO MANAGE THE PATHS
+            file_path = os.path.join(f'{self.path}/snotel_raw/{basin}.zarr')
             df = load_forcing(file_path)
 
             if self.metadata and basin in self.metadata:
@@ -139,19 +133,10 @@ class SnotelDataset(Dataset):
             # Split data
             if self.period == 'train':
                 df_split = df.iloc[:train_len]
-                if self.means is None or self.stds is None:
-                    self.means = df_split.mean()
-                    self.stds = df_split.std()
             elif self.period == 'val':
                 df_split = df.iloc[train_len:train_len + val_len]
-                if self.means is None or self.stds is None:
-                    self.means = df_split.mean()
-                    self.stds = df_split.std()
             elif self.period == 'test':
                 df_split = df.iloc[train_len + val_len:]
-                if self.means is None or self.stds is None:
-                    self.means = df_split.mean()
-                    self.stds = df_split.std()
             else:
                 raise ValueError("Invalid period specified. Use 'train', 'val', or 'test'.")
 
