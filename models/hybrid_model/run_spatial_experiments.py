@@ -14,11 +14,11 @@ from src.diff_snow17 import SNOW17Diff
 from src.lstm import ParameterLSTM
 from utils import get_julian_day, param_scaler # rn the param scaler is not used, but it will be used in the future
 from hybrid_train_eval_spatial import initialize_optimizer
-from hybrid_train_eval_spatial import randomized_cluster_spatial_holdout
+from hybrid_train_eval_spatial import randomized_cluster_spatial_holdout, test_cluster_from_csv
 
 # Device configuration
 
-device = torch.device("cuda:7" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 # Param limits
 
@@ -36,8 +36,8 @@ limits = {
 
 # Metadata
 
-stations = pd.read_csv('snotel_locations.csv')
-selected_sites = pd.read_csv('clusters.csv') 
+stations = pd.read_csv('./csv_spare/snotel_locations.csv')
+selected_sites = pd.read_csv('./csv_spare/clusters.csv') 
 
 
 STATION_METADATA = {} 
@@ -49,18 +49,46 @@ for _, row in stations.iterrows():
 
 # Hyperparameters and dataloading
 
-train_basins = selected_sites['site_id'].to_list()
+cluster_csv_path = '../randomized_cluster_experiments_v0/random_cluster_cv_random_grouping_for_spatial_holdouts_2_20250919_075546/random_cluster_assignments.csv'
+cluster_df = pd.read_csv(cluster_csv_path)
+cluster_df = cluster_df.rename(columns={'random_cluster': 'cluster'})
 
-basins_to_exclude = pd.read_csv('train_basins.csv')['basin'].to_list()
+test_cluster_id = 3
 
-# Filter train basins to only include those existing in the folder with the data (the metadata has a lot more sites)
+train_basins = cluster_df[cluster_df['cluster'] != test_cluster_id]['site_id'].tolist()
 
-train_basins = [basin for basin in train_basins if os.path.exists(f'../data/snotel_raw/{basin}.zarr')]
-train_basins = [basin for basin in train_basins if basin not in basins_to_exclude]
+valid_basins = []
 
-# count the number of basins with 'AK' in the name, and exclude ALASKA basins
+for basin in train_basins:
+    # Check if file exists
+    if not os.path.exists(f'../data/snotel_raw/{basin}.zarr'):
+        print(f"Excluding {basin}: file not found")
+        continue
+    
+    # Exclude Alaska
+    if 'AK' in basin:
+        print(f"Excluding {basin}: Alaska site")
+        continue
+    
+    # Check sufficient data (>7 years)
+    try:
+        data_basin = xr.open_zarr(f'../data/snotel_raw/{basin}.zarr').to_dataframe()
+        data_basin = data_basin.dropna()
+        if data_basin['PRCPSA'].shape[0] > 365 * 7:
+            valid_basins.append(basin)
+        else:
+            print(f"Excluding {basin}: insufficient data ({data_basin['PRCPSA'].shape[0]} days)")
+    except Exception as e:
+        print(f"Excluding {basin}: error loading data - {e}")
 
-train_basins = [basin for basin in train_basins if 'AK' not in basin]
+train_basins = valid_basins
+print(f"\nTotal basins for training (excluding test cluster {test_cluster_id}): {len(train_basins)}")
+
+# Hyperparameters
+sequence_length = 365
+batch_size = 1024
+hidden_size = 64
+learning_rate = 0.001
 
 
 valid_basins = []
@@ -105,7 +133,7 @@ ds_train = SnotelDataset(basins=train_basins,
 
 model = ParameterLSTM(input_size=ds_train.x.shape[-1], 
                       hidden_size=hidden_size, 
-                      output_size=8).to('cuda:7') # outputs 8 parameters
+                      output_size=8).to('cuda:0') # outputs 8 parameters
 
 snow_component = SNOW17Diff().forward
 snow_17 = torch.vmap(snow_component, 
@@ -115,27 +143,52 @@ optimizer = Adam(model.parameters(), lr=learning_rate)
 
 # training 
 
-cluster_df = pd.read_csv('../random_grouping_for_spatial_holdouts_2_/random_cluster_cv_random_grouping_for_spatial_holdouts_2_20250919_075546/random_cluster_assignments.csv')  
-
 
 # Run 
-results = randomized_cluster_spatial_holdout(
+#results = randomized_cluster_spatial_holdout(
+#    model_class=ParameterLSTM,
+#    dataset_class=SnotelDataset,  
+#    cluster_assignments=cluster_df,  
+#    snow_model=snow_17,  
+#    epochs=50,
+#    optimizer_fn=initialize_optimizer,
+#    batch_size=1024,
+#    save_path="../randomized_spatial_holdout_v2",
+#    device="cuda:7",
+#    limits=limits, 
+#    model_args={
+#        'input_size': ds_train.x.shape[-1], 
+#        'hidden_size': 64, 
+#        'output_size': 8
+#    },
+#    experiment_name="hybrid_spatial_holdout",
+#    pred_length=15,
+#    STATION_METADATA=STATION_METADATA
+#)
+
+results = test_cluster_from_csv(
     model_class=ParameterLSTM,
-    dataset_class=SnotelDataset,  
-    cluster_assignments=cluster_df,  
-    snow_model=snow_17,  
-    epochs=50,
+    dataset_class=SnotelDataset,
+    cluster_csv_path=cluster_csv_path,
+    test_cluster=test_cluster_id,
+    snow_model=snow_17,
+    epochs=15,
     optimizer_fn=initialize_optimizer,
-    batch_size=1024,
-    save_path="../randomized_spatial_holdout_v2",
-    device="cuda:7",
-    limits=limits, 
+    batch_size=256,
+    save_path=f"../test_cluster_holdout{test_cluster_id}",
+    device="cuda:0",
+    limits=limits,
     model_args={
         'input_size': ds_train.x.shape[-1], 
         'hidden_size': 64, 
         'output_size': 8
     },
-    experiment_name="hybrid_spatial_holdout",
+    experiment_name="hybrid_cluster_test",
     pred_length=15,
+    early_stopping_patience=5,
+    min_delta=1e-6,
     STATION_METADATA=STATION_METADATA
 )
+
+print(f"Test results for cluster {test_cluster_id}:")
+print(results)

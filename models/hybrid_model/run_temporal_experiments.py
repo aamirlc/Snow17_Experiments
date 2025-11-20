@@ -67,7 +67,7 @@ snow_17 = torch.vmap(
     in_dims=(0, 0, 0, None, None, None, 0, 0, None, 0, 0, 0, None, 0, 0, 0)
 )
 
-RUN_NUMBER = 10  # this is just for seed calculation and experiment naming
+RUN_NUMBER = 5  # this is just for seed calculation and experiment naming
 SEED = 42 + (RUN_NUMBER - 1) * 100
 GPU_ID = 7  
 
@@ -86,7 +86,7 @@ result = train_regional_model(
     metadata=STATION_METADATA,
     snow_model=snow_17,
     param_limits=param_limits,
-    epochs=50,
+    epochs=15,
     data_path='../data',
     temporal_split=(0.7, 0.15, 0.15),
     batch_size=256,
@@ -95,7 +95,7 @@ result = train_regional_model(
     save_path=SAVE_PATH,
     experiment_name=f"final_run{RUN_NUMBER:02d}",
     pred_length=15,
-    patience=15,
+    patience=5,
     device=f"cuda:{GPU_ID}",
     seed=SEED,
     train_fn=train,

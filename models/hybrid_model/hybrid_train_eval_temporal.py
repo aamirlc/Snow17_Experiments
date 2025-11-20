@@ -22,12 +22,13 @@ def load_forcing(path):
     return df
 
 
-def reshape_sequences(x, y, seq_length, date_array, in_org, wteq, stride=5, pred_length=15):
+def reshape_sequences(x, y, seq_length, date_array, full_date_array, in_org, wteq, stride=5, pred_length=15):
     """
     Returns:
         x_seq: (n_seq, seq_length, 4) - normalized [precip, tmax, tmin, tavg]
         y_seq: (n_seq, pred_length) - normalized SWE for LAST pred_length days
         date_seq: (n_seq, seq_length, 1) - dates
+        full_date_seq: (n_seq, seq_length) - full datetime objects
         in_org_seq: (n_seq, seq_length, 2) - unnormalized [precip, tavg]
         wteq_seq: (n_seq, pred_length) - unnormalized SWE for LAST pred_length days
     """
@@ -35,26 +36,30 @@ def reshape_sequences(x, y, seq_length, date_array, in_org, wteq, stride=5, pred
     n_seq = (n_samples - seq_length) // stride + 1
     
     if n_seq <= 0:
+        # --- MODIFIED TUPLE TO INCLUDE full_date_seq ---
         return tuple(np.zeros((0,) + shape) for shape in [
             (seq_length, 4), (pred_length,), (seq_length, 1),
+            (seq_length,), # Shape for full_date_seq
             (seq_length, 2), (pred_length,)
         ])
     
     x_seq = np.zeros((n_seq, seq_length, 4))
     y_seq = np.zeros((n_seq, pred_length))
     date_seq = np.zeros((n_seq, seq_length, 1))
+    full_date_seq = np.empty((n_seq, seq_length), dtype='datetime64[ns]') # <-- ADDED
     in_org_seq = np.zeros((n_seq, seq_length, 2))
     wteq_seq = np.zeros((n_seq, pred_length))
     
     for i, idx in enumerate(range(0, n_samples - seq_length, stride)):
         x_seq[i] = x[idx:idx + seq_length]
         date_seq[i, :, 0] = date_array[idx:idx + seq_length]
+        full_date_seq[i] = full_date_array[idx:idx + seq_length] # <-- ADDED
         in_org_seq[i] = in_org[idx:idx + seq_length]
         
         y_seq[i] = y[idx + seq_length - pred_length:idx + seq_length]
         wteq_seq[i] = wteq[idx + seq_length - pred_length:idx + seq_length]
     
-    return x_seq, y_seq, date_seq, in_org_seq, wteq_seq
+    return x_seq, y_seq, date_seq, full_date_seq, in_org_seq, wteq_seq
 
 
 class TemporalRegionalDataset(Dataset):
@@ -153,6 +158,7 @@ class TemporalRegionalDataset(Dataset):
         x = np.column_stack([df.PRCPSA, df.TMAX, df.TMIN, df.TAVG])
         y = df.WTEQ.values
         dates = pd.to_datetime(df.index).dayofyear.values.astype(np.float32)
+        full_dates = df.index.values # <-- ADDED
         in_org = np.column_stack([df.PRCPSA, df.TAVG])
         wteq = df.WTEQ.values
         
@@ -167,8 +173,8 @@ class TemporalRegionalDataset(Dataset):
             return None
         
         # Reshape
-        x_seq, y_seq, date_seq, in_org_seq, wteq_seq = reshape_sequences(
-            x_norm, y_norm, self.seq_length, dates, in_org, wteq,
+        x_seq, y_seq, date_seq, full_date_seq, in_org_seq, wteq_seq = reshape_sequences( # <-- MODIFIED
+            x_norm, y_norm, self.seq_length, dates, full_dates, in_org, wteq, # <-- MODIFIED
             self.stride, self.pred_length
         )
         
@@ -184,6 +190,7 @@ class TemporalRegionalDataset(Dataset):
         
         return {
             'x': x_seq, 'y': y_seq, 'dates': date_seq,
+            'full_dates': full_date_seq, # <-- ADDED
             'in_org': in_org_seq, 'wteq': wteq_seq,
             'station_ids': station_ids, 'statics': statics
         }
@@ -206,6 +213,7 @@ class TemporalRegionalDataset(Dataset):
         self.wteq = torch.from_numpy(np.concatenate([d['wteq'] for d in all_data])).float()
         self.station_ids = torch.from_numpy(np.concatenate([d['station_ids'] for d in all_data])).long()
         self.statics = torch.from_numpy(np.concatenate([d['statics'] for d in all_data])).float()
+        self.full_dates = np.concatenate([d['full_dates'] for d in all_data]) # <-- ADDED
     
     def _init_empty(self):
         self.x = torch.empty(0, self.seq_length, 4).float()
@@ -215,6 +223,7 @@ class TemporalRegionalDataset(Dataset):
         self.wteq = torch.empty(0, self.pred_length).float()
         self.station_ids = torch.empty(0).long()
         self.statics = torch.empty(0, 2).float()
+        self.full_dates = np.empty((0, self.seq_length), dtype='datetime64[ns]') # <-- ADDED
     
     def __len__(self):
         return len(self.x)
@@ -231,13 +240,25 @@ class TemporalRegionalDataset(Dataset):
         return self.stds
 
 
-def train_regional_model(model_class, all_sites, metadata, snow_model,
-                        param_limits, epochs, data_path='../data',
-                        temporal_split=(0.7, 0.15, 0.15), batch_size=1024,
-                        learning_rate=0.001, model_args=None,
-                        save_path="../results", experiment_name="regional",
-                        pred_length=15, patience=15, device="cuda:7", seed=None,
-                        train_fn=None, eval_fn=None):
+def train_regional_model(model_class, 
+                        all_sites, 
+                        metadata, 
+                        snow_model,
+                        param_limits, 
+                        epochs, 
+                        data_path='../data',
+                        temporal_split=(0.7, 0.15, 0.15), 
+                        batch_size=1024,
+                        learning_rate=0.001, 
+                        model_args=None,
+                        save_path="../results", 
+                        experiment_name="regional",
+                        pred_length=15, 
+                        patience=15, 
+                        device="cuda:7", 
+                        seed=None,
+                        train_fn=None, 
+                        eval_fn=None):
     """
     Train regional model using the train and eval functions from hybrid_train_eval_spatial.py
     

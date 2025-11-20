@@ -28,7 +28,7 @@ def train(model,
           snow_model, 
           parameter_limits, 
           pred_length=15,
-          device='cuda:7'):
+          device='cuda:0'):
 
     """Training of an epoch."""
 
@@ -100,7 +100,7 @@ def evaluate(model,
              snow_model, 
              parameter_limits,
              pred_length=15,
-             device='cuda:7'):
+             device='cuda:0'):
     
     """Validation of an epoch."""
 
@@ -122,7 +122,7 @@ def evaluate(model,
             date = d[:, :, 0]
             jday = get_julian_day(date).to(device)
 
-            optimizer.zero_grad()
+            #optimizer.zero_grad()
 
             params = model(x)
             scf, uadj, mfmax, mfmin, tipm, plwhc, pxtemp1, pxtemp2 = params.permute(2, 0, 1) # trying to estimate all the parameters of the snow model
@@ -738,7 +738,7 @@ def test_cluster_from_csv(
     optimizer_fn,
     batch_size=1024,
     save_path="../experiment_states",
-    device="cuda:7",
+    device="cuda:0",
     limits=None,
     model_args=None,
     experiment_name="csv_cluster_test",
@@ -762,8 +762,8 @@ def test_cluster_from_csv(
     test_sites = cluster_assignments[cluster_assignments['cluster'] == test_cluster]['site_id'].tolist()
     # If clusters are 0 or 1, only use those for training (exclude test_cluster)
     train_all_sites = cluster_assignments[
-        (cluster_assignments['cluster'] != test_cluster) & 
-        (cluster_assignments['cluster'].isin([0, 1, 3]))
+        (cluster_assignments['cluster'] != test_cluster)
+        & (cluster_assignments['cluster'].isin([0, 1]))
     ]['site_id'].tolist()
     
     # Split training sites into train/val (80/20)

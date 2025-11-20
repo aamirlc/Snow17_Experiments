@@ -27,7 +27,8 @@ class ClusterRegionalLSTM(nn.Module):
             nn.Linear(hidden_size + static_size, hidden_size),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden_size, output_size)
+            nn.Linear(hidden_size, output_size),
+            nn.ReLU()
         )
         
     def forward(self, x, static_features):
@@ -377,10 +378,10 @@ if __name__ == "__main__":
     training_results = train_all_cluster_combinations(
         cluster_df_path='cluster_assignments.csv',
         data_path='../data',
-        num_epochs=100,
-        batch_size=32,
+        num_epochs=15,
+        batch_size=256,
         learning_rate=0.001,
-        early_stopping_patience=20,
+        early_stopping_patience=5,
         hidden_size=128,
         save_models=True
     )

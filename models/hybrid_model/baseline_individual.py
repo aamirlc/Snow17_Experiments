@@ -33,7 +33,8 @@ class SiteLSTM(nn.Module):
             nn.Linear(hidden_size, hidden_size // 2),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden_size // 2, output_size)
+            nn.Linear(hidden_size // 2, output_size),
+            nn.ReLU()
         )
         
     def forward(self, x):
@@ -50,6 +51,7 @@ class SiteLSTM(nn.Module):
         final_output = lstm_out[:, -1, :] 
         
         predictions = self.fc(final_output)
+
         
         return predictions
 
@@ -432,7 +434,7 @@ if __name__ == "__main__":
         basins=basins,
         data_path='../data',
         num_epochs=50,  
-        batch_size=32,
+        batch_size=256,
         learning_rate=0.001,
         early_stopping_patience=15,
         hidden_size=64,
