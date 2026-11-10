@@ -123,9 +123,12 @@ class SNOW17Diff(torch.nn.Module):
                              plwhc, pxtemp1, pxtemp2], dim=-1).reshape(n, nsteps, 13)
             flags = ((FLAG_RIPE_STANDALONE if self.ripe_condition == "standalone" else 0) |
                      (FLAG_RAIN_SNOW_LINEAR if self.rain_snow == "linear" else 0))
+            # same expression as the reference loop below (autograd handles d p_atm / d elevation)
+            p_atm = 33.86 * (29.9 - (0.335 * elevation / 100) +
+                             (0.00022 * ((elevation / 100) ** 2.4)))
             swe, outflow, st = snow17_fused(
                 x, torch.broadcast_to(lat, batch_shape).reshape(n),
-                torch.broadcast_to(elevation, batch_shape).reshape(n), dt, flags)
+                torch.broadcast_to(p_atm, batch_shape).reshape(n), dt, flags)
             out = [swe.reshape(shape)]
             if return_outflow:
                 out.append(outflow.reshape(shape))

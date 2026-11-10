@@ -1,9 +1,10 @@
 """Fused SNOW-17 time loop (opt-in fast path of ``SNOW17Diff(backend="fused")``).
 
-The whole recurrence over the time dimension runs in one compiled call (one CUDA
-thread per sample on the GPU, OpenMP over samples on the CPU) and the gradient is a
-hand-written reverse sweep through the recurrence (``snow17_core.h``), wrapped in a
-``torch.autograd.Function``. The equations and PyTorch's sub-gradient conventions are
+The whole time loop runs in one compiled call: the state-independent part of every
+step (melt factor, rain/snow partition, potential melt) in parallel over batch x time,
+the state recurrence with one CUDA thread per sample (OpenMP over samples on the CPU).
+The gradient is a hand-written reverse sweep through the recurrence (``snow17_core.h``),
+wrapped in a ``torch.autograd.Function``. The equations and PyTorch's sub-gradient conventions are
 those of the PyTorch reference loop in ``diff_snow17.py``; ``tests/test_snow17_fused.py``
 checks values and gradients against it.
 
@@ -31,6 +32,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _SOURCES = ("snow17_core.h", "snow17_cuda.cu", "snow17_cpu.cpp")
 N_INPUTS = 13   # time, prec, tair, scf, uadj, mbase, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2
 N_STATES = 4    # ati, w_q, w_i, deficit
+N_WORK = 9      # state-independent per-step quantities (see snow17_core.h)
 STATE_NAMES = ("ati", "w_q", "w_i", "deficit")
 FLAG_RIPE_STANDALONE = 1
 FLAG_RAIN_SNOW_LINEAR = 2
@@ -115,10 +117,10 @@ def _load(kind):
             pre = [i, p] if kind == "cuda" else []
             for sfx in ("f64", "f32"):
                 f = getattr(lib, f"snow17_forward_{kind}_{sfx}")
-                f.argtypes = pre + [p, p, p, d, i, i, i, p, p, p]
+                f.argtypes = pre + [p, p, p, d, i, i, i, p, p, p, p]
                 f.restype = i
                 b = getattr(lib, f"snow17_backward_{kind}_{sfx}")
-                b.argtypes = pre + [p, p, p, p, d, i, i, i, p, p, p, p, p]
+                b.argtypes = pre + [p, p, p, d, i, i, i, p, p, p, p, p, p, p, p]
                 b.restype = i
             _libs[kind] = lib
         return _libs[kind]
@@ -153,47 +155,58 @@ def _ptr(t):
 
 
 class _Snow17FusedFn(torch.autograd.Function):
-    """x: (B, T, 13) packed per-step inputs; lat, elev: (B,). Returns swe (B, T),
-    outflow (B, T), states (B, T, 4) [ati, w_q, w_i, deficit after each step]."""
+    """x: (B, T, 13) packed per-step inputs; lat, p_atm: (B,). Returns swe (B, T),
+    outflow (B, T), states (B, T, 4) [ati, w_q, w_i, deficit after each step] and the
+    state-independent per-step work array d (B, T, 9) (not differentiable; kept for the
+    reverse sweep)."""
 
     @staticmethod
-    def forward(ctx, x, lat, elev, dt, flags):
-        B, T, _ = x.shape  # x, lat, elev are contiguous (see snow17_fused)
+    def forward(ctx, x, lat, p_atm, dt, flags):
+        B, T, _ = x.shape  # x, lat, p_atm are contiguous (see snow17_fused)
+        d = x.new_empty((B, T, N_WORK))
         swe = x.new_empty((B, T))
         outflow = x.new_empty((B, T))
         states = x.new_empty((B, T, N_STATES))
         if B > 0 and T > 0:
-            _call("forward", x, _ptr(x), _ptr(lat), _ptr(elev), float(dt), int(flags), B, T,
-                  _ptr(swe), _ptr(outflow), _ptr(states))
+            _call("forward", x, _ptr(x), _ptr(lat), _ptr(p_atm), float(dt), int(flags), B, T,
+                  _ptr(d), _ptr(swe), _ptr(outflow), _ptr(states))
         ctx.dt, ctx.flags = float(dt), int(flags)
-        ctx.save_for_backward(x, lat, elev, states)
+        ctx.save_for_backward(x, lat, p_atm, states, d)
+        ctx.mark_non_differentiable(d)
         ctx.set_materialize_grads(False)
-        return swe, outflow, states
+        return swe, outflow, states, d
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, g_swe, g_out, g_states):
-        x, lat, elev, states = ctx.saved_tensors
+    def backward(ctx, g_swe, g_out, g_states, _g_d):
+        x, lat, p_atm, states, d = ctx.saved_tensors
         B, T, _ = x.shape
-        gx = torch.zeros_like(x)
-        g_elev = torch.zeros_like(elev)
-        if B > 0 and T > 0 and not (g_swe is None and g_out is None and g_states is None):
-            g_swe = None if g_swe is None else g_swe.contiguous()
-            g_out = None if g_out is None else g_out.contiguous()
-            g_states = None if g_states is None else g_states.contiguous()
-            _call("backward", x, _ptr(x), _ptr(states), _ptr(lat), _ptr(elev), ctx.dt, ctx.flags,
-                  B, T, _ptr(g_swe), _ptr(g_out), _ptr(g_states), _ptr(gx), _ptr(g_elev))
-        return gx, None, g_elev, None, None
+        if B == 0 or T == 0 or (g_swe is None and g_out is None and g_states is None):
+            return torch.zeros_like(x), None, torch.zeros_like(p_atm), None, None
+        g_swe = None if g_swe is None else g_swe.contiguous()
+        g_out = None if g_out is None else g_out.contiguous()
+        g_states = None if g_states is None else g_states.contiguous()
+        gd = torch.empty_like(d)
+        gx = torch.empty_like(x)
+        gp = x.new_empty((B, T))
+        _call("backward", x, _ptr(x), _ptr(lat), _ptr(p_atm), ctx.dt, ctx.flags, B, T,
+              _ptr(d), _ptr(states), _ptr(g_swe), _ptr(g_out), _ptr(g_states),
+              _ptr(gd), _ptr(gx), _ptr(gp))
+        return gx, None, gp.sum(dim=1), None, None
 
 
-def snow17_fused(x, lat, elev, dt, flags=0):
-    """Run the fused SNOW-17 loop. See ``_Snow17FusedFn``; all tensors must share one
-    floating dtype (float32/float64) and device."""
+def snow17_fused(x, lat, p_atm, dt, flags=0):
+    """Run the fused SNOW-17 loop; returns ``(swe, outflow, states)``.
+
+    x: (B, T, 13) [time, prec, tair, scf, uadj, mbase, mfmax, mfmin, tipm, nmf, plwhc,
+    pxtemp1, pxtemp2]; lat, p_atm (atmospheric pressure, mb): (B,). All tensors must
+    share one floating dtype (float32/float64) and device."""
     if x.dtype not in (torch.float64, torch.float32):
         raise TypeError(f"fused SNOW-17 supports float32/float64, got {x.dtype}")
     if x.dim() != 3 or x.shape[-1] != N_INPUTS:
         raise ValueError(f"x must have shape (B, T, {N_INPUTS}), got {tuple(x.shape)}")
-    if lat.shape != x.shape[:1] or elev.shape != x.shape[:1]:
-        raise ValueError("lat and elev must have shape (B,)")
-    return _Snow17FusedFn.apply(x.contiguous(), lat.to(x.dtype).contiguous(),
-                                elev.to(x.dtype).contiguous(), dt, flags)
+    if lat.shape != x.shape[:1] or p_atm.shape != x.shape[:1]:
+        raise ValueError("lat and p_atm must have shape (B,)")
+    swe, outflow, states, _ = _Snow17FusedFn.apply(
+        x.contiguous(), lat.to(x.dtype).contiguous(), p_atm.to(x.dtype).contiguous(), dt, flags)
+    return swe, outflow, states
