@@ -33,29 +33,56 @@ class SNOW17Diff(torch.nn.Module):
     float or a tensor broadcastable to ``prec.shape`` (e.g. ``(batch, seq)``
     for time-varying LSTM-predicted parameters). ``lat`` and ``elevation`` may
     be a float or a ``(batch,)`` tensor (one value per sample).
+
+    Backends
+    --------
+    ``backend="torch"`` (default) is the reference implementation: a Python loop
+    over time steps built from PyTorch operations, differentiated by autograd.
+    ``backend="fused"`` (alias ``"cuda"``) runs the same recurrence in one
+    compiled call per batch (CUDA kernel with one thread per sample, or OpenMP on
+    the CPU) with a hand-written reverse-mode gradient (``snow17_fused/``). It
+    implements the same equations and sub-gradient conventions and is tested
+    against the reference (``tests/test_snow17_fused.py``), but it is opt-in:
+    it needs a compiler on first use (``nvcc`` / ``g++``), supports first-order
+    gradients only, and agrees with the reference to rounding error rather than
+    bit for bit.
+
+    ``dtype`` is the precision of the SNOW-17 computation (default float64, as in
+    all published runs).
     """
 
     RIPE_CONDITIONS = ("anderson", "standalone")
     RAIN_SNOW = ("sigmoid", "linear")
+    BACKENDS = ("torch", "fused", "cuda")
 
-    def __init__(self, ripe_condition="anderson", rain_snow="sigmoid"):
+    def __init__(self, ripe_condition="anderson", rain_snow="sigmoid", backend="torch",
+                 dtype=torch.float64):
         super(SNOW17Diff, self).__init__()
         if ripe_condition not in self.RIPE_CONDITIONS:
             raise ValueError(f"ripe_condition must be one of {self.RIPE_CONDITIONS}")
         if rain_snow not in self.RAIN_SNOW:
             raise ValueError(f"rain_snow must be one of {self.RAIN_SNOW}")
+        if backend not in self.BACKENDS:
+            raise ValueError(f"backend must be one of {self.BACKENDS}")
+        if dtype not in (torch.float64, torch.float32):
+            raise ValueError("dtype must be torch.float64 or torch.float32")
         self.ripe_condition = ripe_condition
         self.rain_snow = rain_snow
+        self.backend = "fused" if backend == "cuda" else backend
+        self.dtype = dtype
 
     def forward(self, time, prec, tair, lat, elevation, dt, scf,
                 uadj, mbase, mfmax, mfmin, tipm, nmf,
-                plwhc, pxtemp1, pxtemp2, return_outflow=False):
+                plwhc, pxtemp1, pxtemp2, return_outflow=False, return_states=False):
         """Run SNOW-17 over the last (time) dimension.
 
-        Returns SWE (mm) with shape ``prec.shape`` (float64); if
-        ``return_outflow`` is True returns ``(swe, outflow)``.
+        Returns SWE (mm) with shape ``prec.shape`` (``self.dtype``, float64 by
+        default); if ``return_outflow`` is True returns ``(swe, outflow)``. With
+        ``return_states`` a dict of the model states after every step
+        (``ati``, ``w_q``, ``w_i``, ``deficit``; each of shape ``prec.shape``) is
+        appended to the returned tuple.
         """
-        dtype = torch.float64
+        dtype = self.dtype
         prec = torch.as_tensor(prec)
         device = prec.device
         prec = prec.to(dtype)
@@ -86,6 +113,26 @@ class SNOW17Diff(torch.nn.Module):
         pxtemp1, pxtemp2 = per_step(pxtemp1), per_step(pxtemp2)
         lat, elevation = per_sample(lat), per_sample(elevation)
 
+        if self.backend == "fused":
+            from .snow17_fused import (FLAG_RAIN_SNOW_LINEAR, FLAG_RIPE_STANDALONE, STATE_NAMES,
+                                       snow17_fused)
+            n = 1
+            for k in batch_shape:
+                n *= k
+            x = torch.stack([time, prec, tair, scf, uadj, mbase, mfmax, mfmin, tipm, nmf,
+                             plwhc, pxtemp1, pxtemp2], dim=-1).reshape(n, nsteps, 13)
+            flags = ((FLAG_RIPE_STANDALONE if self.ripe_condition == "standalone" else 0) |
+                     (FLAG_RAIN_SNOW_LINEAR if self.rain_snow == "linear" else 0))
+            swe, outflow, st = snow17_fused(
+                x, torch.broadcast_to(lat, batch_shape).reshape(n),
+                torch.broadcast_to(elevation, batch_shape).reshape(n), dt, flags)
+            out = [swe.reshape(shape)]
+            if return_outflow:
+                out.append(outflow.reshape(shape))
+            if return_states:
+                out.append({name: st[..., j].reshape(shape) for j, name in enumerate(STATE_NAMES)})
+            return out[0] if len(out) == 1 else tuple(out)
+
         zeros = torch.zeros(batch_shape, dtype=dtype, device=device)
         # Antecedent temperature index, deg C
         ati = zeros
@@ -104,6 +151,7 @@ class SNOW17Diff(torch.nn.Module):
         tipm_dt = 1.0 - (1.0 - tipm) ** (dt / 6.0)
 
         swe_steps, outflow_steps = [], []
+        state_steps = {"ati": [], "w_q": [], "w_i": [], "deficit": []} if return_states else None
 
         for i in range(nsteps):
             mfmax_i = mfmax[..., i]
@@ -111,7 +159,7 @@ class SNOW17Diff(torch.nn.Module):
             t_air_mean = tair[..., i]
             precip = prec[..., i]
 
-            mf = self.melt_function(time[..., i], dt, lat, mfmax_i, mfmin[..., i])
+            mf = self.melt_function(time[..., i], dt, lat, mfmax_i, mfmin[..., i], dtype=dtype)
 
             # Rain / snow partition
             fracsnow = self.snow_fraction(t_air_mean, pxtemp1[..., i], pxtemp2[..., i])
@@ -196,11 +244,18 @@ class SNOW17Diff(torch.nn.Module):
 
             swe_steps.append(swe)
             outflow_steps.append(excess)
+            if return_states:
+                state_steps["ati"].append(ati)
+                state_steps["w_q"].append(w_q)
+                state_steps["w_i"].append(w_i)
+                state_steps["deficit"].append(deficit)
 
-        model_swe = torch.stack(swe_steps, dim=-1)
+        out = [torch.stack(swe_steps, dim=-1)]
         if return_outflow:
-            return model_swe, torch.stack(outflow_steps, dim=-1)
-        return model_swe
+            out.append(torch.stack(outflow_steps, dim=-1))
+        if return_states:
+            out.append({k: torch.stack(v, dim=-1) for k, v in state_steps.items()})
+        return out[0] if len(out) == 1 else tuple(out)
 
     def snow_fraction(self, t_air, pxtemp1, pxtemp2):
         """Fraction of precipitation falling as snow."""
@@ -212,7 +267,7 @@ class SNOW17Diff(torch.nn.Module):
         return torch.sigmoid(-slope * (t_air - average))
 
     @staticmethod
-    def melt_function(t, dt, lat, mfmax, mfmin):
+    def melt_function(t, dt, lat, mfmax, mfmin, dtype=torch.float64):
         """
         Seasonal variation calcs - indexed for Non-Rain melt.
 
@@ -232,7 +287,7 @@ class SNOW17Diff(torch.nn.Module):
         meltf : tensor
             Melt factor for the current timestep.
         """
-        jday = torch.as_tensor(t).to(torch.float64)
+        jday = torch.as_tensor(t).to(dtype)
         n_mar21 = jday - 80
         days = 365
         # seasonal variation
@@ -247,7 +302,7 @@ class SNOW17Diff(torch.nn.Module):
             (jday <= 77) | (jday >= 267), torch.zeros_like(jday),
             torch.where((jday >= 117) & (jday <= 227), torch.ones_like(jday),
                         torch.where(jday <= 116, ramp_up, ramp_down)))
-        lat = torch.as_tensor(lat, device=jday.device).to(torch.float64)
+        lat = torch.as_tensor(lat, device=jday.device).to(dtype)
         av = torch.where(lat < 54, torch.ones_like(av_north), av_north)
 
         return (dt / 6) * ((sv * av * (mfmax - mfmin)) + mfmin)
