@@ -144,3 +144,22 @@ seeds, sweep, timing) was smoke-tested on CPU against a scratch copy of the A1 v
 `models/hybrid_model`. Only `load_forcing` was patched, to read pickles, because zarr is
 not installed locally. `SNOW17_HYBRID_DIR` points the scripts at such a copy and is for
 testing only. Same-seed runs reproduced identical losses.
+
+## Optional fast path (opt-in; default behaviour is unchanged)
+
+Every training script that uses `rev_common.add_common_args` accepts:
+
+| flag | default | effect |
+|---|---|---|
+| `--snow-backend fused` | `torch` | SNOW-17 time loop in one compiled call per batch (CUDA kernel / OpenMP) with a hand-written adjoint instead of the PyTorch loop + autograd. Same equations, float64; agrees with the reference to ~1e-12 mm and ~1e-14 relative in the gradients (`tests/test_snow17_fused.py`). Compiled on first use with `nvcc` (`$SNOW17_NVCC`, `$CUDA_HOME/bin`, `PATH`, `/usr/local/cuda/bin`) or `g++` for CPU tensors; cached in `~/.cache/snow17_fused` (`$SNOW17_FUSED_CACHE`). |
+| `--fast-loader cpu\|gpu` | `off` | Batched-indexing loader with the same batches in the same order as the `DataLoader` for the same seed (`tests/test_fast_loader.py`); `gpu` also preloads all windows to `--device` (about 10 kB per 365-day window, i.e. ~16 GB for 1.6 M windows -- use `cpu` if that does not fit). |
+| `--torch-threads N` | torch default | `torch.set_num_threads(N)`. On a many-core shared node the default (one thread per core) makes the small CPU tensor operations of the data path 10-50x slower; 4-8 is a good value. |
+
+The wrappers (`run_seeds.py`, `hidden_size_sweep.py`, `static_param_ablation.py`) pass these through
+`--extra "--snow-backend fused --fast-loader gpu --torch-threads 8"`.
+
+* `speed_benchmark.py` -- forward / backward / training-step / loader / epoch timings of both backends and
+  all loaders on real windows (protocol in its docstring).
+* `compare_backends.py` -- trains the same model with the same seed on the reference and on the fast path
+  and reports the differences in the loss curve, weights and predictions.
+* `timing_benchmark.py --snow-backend fused` times the fused loop with the published protocol.

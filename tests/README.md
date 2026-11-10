@@ -57,3 +57,18 @@ These are intentional in `SNOW17Diff` and are covered by tests:
 4. **Shared mass leak.** Both codes lose `plwhc·deficit` when a cold pack
    ripens: the excess is computed with `deficit·(1+plwhc)` but only `deficit`
    refreezes (`test_known_plwhc_deficit_leak`).
+
+## Fused SNOW-17 backend and fast loader
+
+* `test_snow17_fused.py`: `SNOW17Diff(backend="fused")` (compiled time loop with a
+  hand-written adjoint) against the PyTorch reference loop: SWE, outflow and the four
+  states after every step, and gradients with respect to every parameter series, the
+  forcing, day of year and elevation; several climate regimes, all four
+  ripeness / rain-snow variants, per-sample lat/elev, float64 and float32, exact ties
+  at the branch boundaries, `torch.autograd.gradcheck`. Tolerances are stated in the
+  module docstring. Needs `g++` (CPU build); the CUDA build is tested too when a GPU
+  and `nvcc` are present. Skipped if no compiler is available.
+* `test_fast_loader.py`: `rev_common.FastBatchLoader` yields the same batches in the
+  same order as the `DataLoader`; two epochs of training on the fast path give the
+  same losses, weights and predictions as the reference path; defaults are the
+  reference path.
