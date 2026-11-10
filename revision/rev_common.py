@@ -692,6 +692,35 @@ def pooled_summary(daily: pd.DataFrame, sm: pd.DataFrame) -> Dict[str, float]:
     }
 
 
+def check_fused_backend(model, batch, cfg: RunConfig, pred_tol_mm: float = 1e-6,
+                        grad_rel_tol: float = 1e-8) -> dict:
+    """Per-run guard for the opt-in fused SNOW-17: push one batch through the fused and the
+    PyTorch reference backends, compare SWE predictions and the gradients of the loss
+    w.r.t. every network weight, and raise if they disagree. Leaves no gradients behind and
+    draws no random numbers: the hybrid networks have no dropout, so train mode (needed for
+    cuDNN LSTM backward) is deterministic; the batch is supplied by the caller."""
+    import torch
+
+    was_training = model.training
+    model.train()
+    out = {}
+    for name in ("fused", "torch"):
+        model.zero_grad(set_to_none=True)
+        loss, _, pred = hybrid_step(model, build_snow_model(name), batch, cfg)
+        loss.backward()
+        g = torch.cat([p.grad.flatten() for p in model.parameters() if p.grad is not None])
+        out[name] = (pred.detach(), g.detach(), float(loss.item()))
+    model.zero_grad(set_to_none=True)
+    model.train(was_training)
+    (pf, gf, lf), (pr, gr, lr_) = out["fused"], out["torch"]
+    res = {"pred_max_abs_diff_mm": float((pf - pr).abs().max()),
+           "grad_max_rel_diff": float((gf - gr).abs().max() / gr.abs().max().clamp_min(1e-300)),
+           "loss_fused": lf, "loss_torch": lr_, "batch_size": int(pf.shape[0])}
+    if not (res["pred_max_abs_diff_mm"] <= pred_tol_mm and res["grad_max_rel_diff"] <= grad_rel_tol):
+        raise RuntimeError(f"fused SNOW-17 disagrees with the reference: {res}")
+    return res
+
+
 def fit_and_evaluate(train_ds, val_ds, test_ds, sites_train, sites_val, sites_test,
                      cfg: RunConfig, out_dir: str, run_name: str,
                      extra_summary: Optional[dict] = None) -> dict:
@@ -713,6 +742,10 @@ def fit_and_evaluate(train_ds, val_ds, test_ds, sites_train, sites_val, sites_te
 
     print(f"[{run_name}] model={cfg.model_kind} params={count_params(model)} "
           f"train={len(train_ds)} val={len(val_ds)} test={0 if test_ds is None else len(test_ds)} windows")
+    backend_check = None
+    if cfg.model_kind == "hybrid" and cfg.snow_backend == "fused":
+        backend_check = check_fused_backend(model, next(iter(make_loader(val_ds, cfg, shuffle=False))), cfg)
+        print(f"[{run_name}] fused-vs-reference check passed: {backend_check}")
     hist, best, best_ep, bad = [], float("inf"), -1, 0
     t0 = time.time()
     for ep in range(cfg.epochs):
@@ -747,7 +780,8 @@ def fit_and_evaluate(train_ds, val_ds, test_ds, sites_train, sites_val, sites_te
                "n_trainable_params": count_params(model), "best_epoch": best_ep + 1,
                "best_val_loss": best, "epochs_run": len(hist),
                "n_sites_train": len(set(sites_train)), "n_sites_val": len(set(sites_val)),
-               "n_sites_test": 0 if sites_test is None else len(set(sites_test))}
+               "n_sites_test": 0 if sites_test is None else len(set(sites_test)),
+               "fused_backend_check": backend_check}
     if extra_summary:
         summary.update(extra_summary)
 
