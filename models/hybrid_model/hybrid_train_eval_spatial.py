@@ -13,7 +13,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader
 from sklearn.model_selection import KFold, train_test_split
 
-from utils import get_julian_day
+from utils import get_julian_day, compute_static_stats, normalize_statics
 import pickle
 
 from temporal_dataset import TemporalSnotelDataset
@@ -22,64 +22,76 @@ from datetime import datetime
 from matplotlib import pyplot as plt
 
 
+PARAM_NAMES = ('scf', 'uadj', 'mfmax', 'mfmin', 'tipm', 'plwhc', 'pxtemp1', 'pxtemp2')
+
+
+def _hybrid_forward(model, x, oi, d, statics, snow_model, parameter_limits, device,
+                    use_statics=True, static_stats=None):
+    """
+    Shared forward pass of the hybrid model for one batch.
+
+    statics : (batch, 2) raw [latitude, elevation]. The raw per-sample values
+    are passed to SNOW-17 (latitude -> melt factor seasonality, elevation ->
+    atmospheric pressure). If ``use_statics`` the LSTM additionally receives the
+    statics normalized with the training-set ``static_stats``.
+
+    Returns (y_pred (batch, seq) float64 SWE in mm, raw LSTM outputs (batch, seq, 8)).
+    """
+    latitude = statics[:, 0].double()
+    elevation = statics[:, 1].double()
+    date = d[:, :, 0]
+    jday = get_julian_day(date).to(device)
+
+    if use_statics:
+        if static_stats is None:
+            raise ValueError("use_statics=True requires static_stats (training-set mean/std of lat/elev).")
+        params = model(x, normalize_statics(statics, static_stats))
+    else:
+        params = model(x)
+
+    # (8, batch, seq); constrain each parameter to its range with a sigmoid
+    raw = params.permute(2, 0, 1)
+    p = {}
+    for name, value in zip(PARAM_NAMES, raw):
+        lo, hi = parameter_limits[name]
+        p[name] = torch.sigmoid(value.to(device)) * (hi - lo) + lo
+
+    # nmf fixed at 0.15 and mbase at 0.0 (same as the standalone calibration)
+    y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24,
+                        p['scf'], p['uadj'], 0.0, p['mfmax'], p['mfmin'], p['tipm'], 0.15,
+                        p['plwhc'], p['pxtemp1'], p['pxtemp2']).to(device)
+    return y_pred, params
+
+
 def train(model, 
           optimizer, 
           dataloader, 
           snow_model, 
           parameter_limits, 
           pred_length=15,
-          device='cuda:0'):
+          device='cuda:0',
+          use_statics=True,
+          static_stats=None):
 
     """Training of an epoch."""
 
     model.train()
-    criterion = nn.MSELoss()
     loss_avg = 0.0
 
     pbar = tqdm(total=len(dataloader), desc="Training", unit="batch")
 
-    for i, (x, y, stations, d, oi, oo, statics) in enumerate(dataloader): # current plan: pass the statics along with the basin ids in the dataset class
+    for i, (x, y, stations, d, oi, oo, statics) in enumerate(dataloader):
             
         x, y = x.to(device), y.to(device).double()
         oi, oo = oi.to(device), oo.to(device).double()
         statics, stations = statics.to(device), stations.to(device)
 
-        latitude, elevation = float((statics[0, 0].item())), float((statics[0, 1].item()))
-        date = d[:, :, 0]
-        jday = get_julian_day(date).to(device)
-
         optimizer.zero_grad() 
 
-        params = model(x)
-        scf, uadj, mfmax, mfmin, tipm, plwhc, pxtemp1, pxtemp2 = params.permute(2, 0, 1) # trying to estimate all the parameters of the snow model
-        scf, uadj, mfmax, mfmin, tipm, plwhc, pxtemp1, pxtemp2 = (
-            scf.to(device), uadj.to(device), mfmax.to(device),
-            mfmin.to(device), tipm.to(device), plwhc.to(device),
-            pxtemp1.to(device), pxtemp2.to(device)
-        )
+        y_pred, _ = _hybrid_forward(model, x, oi, d, statics, snow_model, parameter_limits,
+                                    device, use_statics=use_statics, static_stats=static_stats)
 
-        # impose limits on the parameters
-
-        scf = torch.sigmoid(scf) * (parameter_limits['scf'][1] - parameter_limits['scf'][0]) + parameter_limits['scf'][0]
-        uadj = torch.sigmoid(uadj) * (parameter_limits['uadj'][1] - parameter_limits['uadj'][0]) + parameter_limits['uadj'][0]
-        mfmax = torch.sigmoid(mfmax) * (parameter_limits['mfmax'][1] - parameter_limits['mfmax'][0]) + parameter_limits['mfmax'][0]
-        mfmin = torch.sigmoid(mfmin) * (parameter_limits['mfmin'][1] - parameter_limits['mfmin'][0]) + parameter_limits['mfmin'][0]
-        tipm = torch.sigmoid(tipm) * (parameter_limits['tipm'][1] - parameter_limits['tipm'][0]) + parameter_limits['tipm'][0]
-        #nmf = torch.sigmoid(nmf) * (parameter_limits['nmf'][1] - parameter_limits['nmf'][0]) + parameter_limits['nmf'][0]
-        plwhc = torch.sigmoid(plwhc) * (parameter_limits['plwhc'][1] - parameter_limits['plwhc'][0]) + parameter_limits['plwhc'][0]
-        pxtemp1 = torch.sigmoid(pxtemp1) * (parameter_limits['pxtemp1'][1] - parameter_limits['pxtemp1'][0]) + parameter_limits['pxtemp1'][0]
-        pxtemp2 = torch.sigmoid(pxtemp2) * (parameter_limits['pxtemp2'][1] - parameter_limits['pxtemp2'][0]) + parameter_limits['pxtemp2'][0]
-
-        # all_params = torch.stack([uadj, mfmax, mfmin, tipm, nmf, plwhc, pxtemp1, pxtemp2], dim=-1)
-
-        # param_change = (all_params[:, 1:, :] - all_params[:, :-1, :]) / (all_params[:, :-1, :] + 1e-5) # to avoid division by zero
-        # penalty_mask = (param_change > 0.1).float() 
-        # penalty = torch.sum(penalty_mask * param_change) * lambda_penalty
-
-        y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, scf, uadj, 0.0,
-                                 mfmax, mfmin, tipm, 0.15, plwhc, pxtemp1, pxtemp2).to(device) 
-
-        loss = F.mse_loss(oo, y_pred[:, -pred_length:]) # 30 days
+        loss = F.mse_loss(oo, y_pred[:, -pred_length:])
 
         loss.backward()
 
@@ -100,12 +112,13 @@ def evaluate(model,
              snow_model, 
              parameter_limits,
              pred_length=15,
-             device='cuda:0'):
+             device='cuda:0',
+             use_statics=True,
+             static_stats=None):
     
     """Validation of an epoch."""
 
     model.eval()
-    criterion = nn.MSELoss()
     loss_avg = 0.0
 
     obs, preds, dates, param = [], [], [], []
@@ -117,44 +130,17 @@ def evaluate(model,
             x, y = x.to(device), y.to(device).double()
             oi, oo = oi.to(device), oo.to(device).double()
             statics, stations = statics.to(device), stations.to(device)
-
-            latitude, elevation = float((statics[0, 0].item())), float((statics[0, 1].item()))
             date = d[:, :, 0]
-            jday = get_julian_day(date).to(device)
 
-            #optimizer.zero_grad()
+            y_pred, params = _hybrid_forward(model, x, oi, d, statics, snow_model, parameter_limits,
+                                             device, use_statics=use_statics, static_stats=static_stats)
 
-            params = model(x)
-            scf, uadj, mfmax, mfmin, tipm, plwhc, pxtemp1, pxtemp2 = params.permute(2, 0, 1) # trying to estimate all the parameters of the snow model
-            scf, uadj, mfmax, mfmin, tipm, plwhc, pxtemp1, pxtemp2 = (
-                scf.to(device), uadj.to(device), mfmax.to(device),
-                mfmin.to(device), tipm.to(device), plwhc.to(device),
-                pxtemp1.to(device), pxtemp2.to(device)
-            )
-            
-            # applying constraints on the parameters
-
-            # shapes are (batch, seq)
-
-            scf = torch.sigmoid(scf) * (parameter_limits['scf'][1] - parameter_limits['scf'][0]) + parameter_limits['scf'][0]
-            uadj = torch.sigmoid(uadj) * (parameter_limits['uadj'][1] - parameter_limits['uadj'][0]) + parameter_limits['uadj'][0]
-            mfmax = torch.sigmoid(mfmax) * (parameter_limits['mfmax'][1] - parameter_limits['mfmax'][0]) + parameter_limits['mfmax'][0]
-            mfmin = torch.sigmoid(mfmin) * (parameter_limits['mfmin'][1] - parameter_limits['mfmin'][0]) + parameter_limits['mfmin'][0]
-            tipm = torch.sigmoid(tipm) * (parameter_limits['tipm'][1] - parameter_limits['tipm'][0]) + parameter_limits['tipm'][0]
-            #nmf = torch.sigmoid(nmf) * (parameter_limits['nmf'][1] - parameter_limits['nmf'][0]) + parameter_limits['nmf'][0]
-            plwhc = torch.sigmoid(plwhc) * (parameter_limits['plwhc'][1] - parameter_limits['plwhc'][0]) + parameter_limits['plwhc'][0]
-            pxtemp1 = torch.sigmoid(pxtemp1) * (parameter_limits['pxtemp1'][1] - parameter_limits['pxtemp1'][0]) + parameter_limits['pxtemp1'][0]
-            pxtemp2 = torch.sigmoid(pxtemp2) * (parameter_limits['pxtemp2'][1] - parameter_limits['pxtemp2'][0]) + parameter_limits['pxtemp2'][0]
-
-            y_pred = snow_model(jday, oi[:, :, 0], oi[:, :, -1], latitude, elevation, 24, scf, uadj, 0.0,
-                                 mfmax, mfmin, tipm, 0.15, plwhc, pxtemp1, pxtemp2).to(device)
-
-            loss = F.mse_loss(oo, y_pred[:, -pred_length:]) # 30 days
+            loss = F.mse_loss(oo, y_pred[:, -pred_length:])
 
             loss_avg += loss.item()
 
             obs.append(oo[:, -pred_length:].cpu().numpy())
-            preds.append(y_pred[:, -pred_length:].cpu().numpy()) #FIXME 
+            preds.append(y_pred[:, -pred_length:].cpu().numpy())
             dates.append(date[:, -pred_length:].cpu().numpy())
             param.append(params.permute(2, 0, 1).cpu().numpy())
 
@@ -177,7 +163,9 @@ def train_and_evaluate(model,
                        experiment_name='dummy_name', 
                        num_epochs=10,
                        val_loader=None, 
-                       device='cuda:7'):
+                       device='cuda:7',
+                       use_statics=False,
+                       static_stats=None):
     
     """Training and evaluation loop."""
 
@@ -188,8 +176,10 @@ def train_and_evaluate(model,
     for epoch in range(num_epochs):
         # Training and eval
 
-        train_loss = train(model, optimizer, train_loader, snow_model, lim)
-        val_loss, _, _ = evaluate(model, optimizer, val_loader, snow_model, lim)
+        train_loss = train(model, optimizer, train_loader, snow_model, lim, device=device,
+                           use_statics=use_statics, static_stats=static_stats)
+        val_loss, _, _, _, _ = evaluate(model, optimizer, val_loader, snow_model, lim, device=device,
+                                        use_statics=use_statics, static_stats=static_stats)
         history['val_loss'].append(val_loss)
         if val_loss < best_val_loss:
             best_val_loss = val_loss
@@ -222,7 +212,8 @@ def randomized_cluster_spatial_holdout(
     pred_length=15,
     early_stopping_patience=3,
     min_delta=1e-6,
-    STATION_METADATA=None
+    STATION_METADATA=None,
+    use_statics=True
 ):
     """
     Cluster-based spatial holdout cross-validation.
@@ -272,7 +263,9 @@ def randomized_cluster_spatial_holdout(
             stride=5,
             pred_length=pred_length,
             train_ratio=1.0,
-            metadata=STATION_METADATA
+            metadata=STATION_METADATA,
+            means=train_dataset.get_means(),  # normalize with training-site stats
+            stds=train_dataset.get_stds()
         )
         
         test_dataset = dataset_class(
@@ -282,14 +275,19 @@ def randomized_cluster_spatial_holdout(
             stride=5,
             pred_length=pred_length,
             train_ratio=1.0,
-            metadata=STATION_METADATA
+            metadata=STATION_METADATA,
+            means=train_dataset.get_means(),  # normalize with training-site stats
+            stds=train_dataset.get_stds()
         )
         
         train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
         val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
         test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
         
-        model = model_class(**model_args).to(device)
+        # training-set mean/std of the static attributes (lat, elev) for the LSTM input;
+        # SNOW-17 always receives the raw per-sample lat/elev
+        static_stats = compute_static_stats(train_dataset.statics) if use_statics else None
+        model = model_class(**{**model_args, 'static_size': 2 if use_statics else 0}).to(device)
         optimizer = optimizer_fn(model)
         
         train_losses = []
@@ -306,7 +304,9 @@ def randomized_cluster_spatial_holdout(
                 snow_model=snow_model,
                 parameter_limits=limits,
                 pred_length=pred_length,
-                device=device
+                device=device,
+                use_statics=use_statics,
+                static_stats=static_stats
             )
             train_losses.append(train_loss)
             
@@ -317,7 +317,9 @@ def randomized_cluster_spatial_holdout(
                 snow_model=snow_model,
                 parameter_limits=limits,
                 pred_length=pred_length,
-                device=device
+                device=device,
+                use_statics=use_statics,
+                static_stats=static_stats
             )
             val_losses.append(val_loss)
             
@@ -332,6 +334,7 @@ def randomized_cluster_spatial_holdout(
                 torch.save({
                     'epoch': epoch,
                     'model_state_dict': model.state_dict(),
+                    'static_stats': static_stats,
                     'train_loss': train_loss,
                     'val_loss': val_loss,
                 }, f"{save_path}/{exp_name}_best.pth")
@@ -351,7 +354,9 @@ def randomized_cluster_spatial_holdout(
             snow_model=snow_model,
             parameter_limits=limits,
             pred_length=pred_length,
-            device=device
+            device=device,
+            use_statics=use_statics,
+            static_stats=static_stats
         )
         
         print(f"  Test Loss: {test_loss:.6f}")
@@ -413,7 +418,8 @@ def temporal_site_individual_training(
     pred_length=15,
     temporal_split=(0.7, 0.15, 0.15),  # train, val, test ratios
     early_stopping_patience=15,  # Stop if no improvement for 15 epochs
-    min_delta=1e-6  # Minimum change to qualify as improvement
+    min_delta=1e-6,  # Minimum change to qualify as improvement
+    use_statics=True  # feed normalized lat/elev to the LSTM
 ):
 
 
@@ -513,7 +519,10 @@ def temporal_site_individual_training(
             test_loader = DataLoader(test_dataset, batch_size=min(batch_size, len(test_dataset)), shuffle=False)
             
             # Initialize model and optimizer for this site
-            model = model_class(**model_args).to(device)
+            # training-set mean/std of the static attributes (lat, elev) for the LSTM input;
+            # SNOW-17 always receives the raw per-sample lat/elev
+            static_stats = compute_static_stats(train_dataset.statics) if use_statics else None
+            model = model_class(**{**model_args, 'static_size': 2 if use_statics else 0}).to(device)
             optimizer = optimizer_fn(model)
             
             # losses tracking
@@ -539,7 +548,9 @@ def temporal_site_individual_training(
                     snow_model=snow_model,
                     parameter_limits=limits,
                     pred_length=pred_length,
-                    device=device
+                    device=device,
+                    use_statics=use_statics,
+                    static_stats=static_stats
                 )
                 train_losses.append(train_loss)
                 
@@ -551,7 +562,9 @@ def temporal_site_individual_training(
                     snow_model=snow_model,
                     parameter_limits=limits,
                     pred_length=pred_length,
-                    device=device
+                    device=device,
+                    use_statics=use_statics,
+                    static_stats=static_stats
                 )
                 val_losses.append(val_loss)
                 
@@ -569,6 +582,7 @@ def temporal_site_individual_training(
                         'site_id': site_id,
                         'epoch': epoch,
                         'model_state_dict': model.state_dict(),
+                        'static_stats': static_stats,
                         'optimizer_state_dict': optimizer.state_dict(),
                         'train_loss': train_loss,
                         'val_loss': val_loss,
@@ -588,6 +602,7 @@ def temporal_site_individual_training(
                 'site_id': site_id,
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
+                'static_stats': static_stats,
                 'optimizer_state_dict': optimizer.state_dict(),
                 'train_loss': train_losses[-1],
                 'val_loss': val_losses[-1],
@@ -613,7 +628,9 @@ def temporal_site_individual_training(
                 snow_model=snow_model,
                 parameter_limits=limits,
                 pred_length=pred_length,
-                device=device
+                device=device,
+                use_statics=use_statics,
+                static_stats=static_stats
             )
             
             early_stop_msg = " (Early Stopped)" if stopped_early else ""
@@ -745,7 +762,8 @@ def test_cluster_from_csv(
     pred_length=15,
     early_stopping_patience=15,
     min_delta=1e-6,
-    STATION_METADATA=None
+    STATION_METADATA=None,
+    use_statics=True
 ):
     
     os.makedirs(save_path, exist_ok=True)
@@ -804,7 +822,9 @@ def test_cluster_from_csv(
         stride=5,
         pred_length=pred_length,
         train_ratio=1.0,
-        metadata=STATION_METADATA
+        metadata=STATION_METADATA,
+        means=train_dataset.get_means(),  # normalize with training-site stats
+        stds=train_dataset.get_stds()
     )
     
     test_dataset = dataset_class(
@@ -814,7 +834,9 @@ def test_cluster_from_csv(
         stride=5,
         pred_length=pred_length,
         train_ratio=1.0,
-        metadata=STATION_METADATA
+        metadata=STATION_METADATA,
+        means=train_dataset.get_means(),  # normalize with training-site stats
+        stds=train_dataset.get_stds()
     )
     
     # Create loaders
@@ -823,7 +845,10 @@ def test_cluster_from_csv(
     test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
     
     # Initialize model
-    model = model_class(**model_args).to(device)
+    # training-set mean/std of the static attributes (lat, elev) for the LSTM input;
+    # SNOW-17 always receives the raw per-sample lat/elev
+    static_stats = compute_static_stats(train_dataset.statics) if use_statics else None
+    model = model_class(**{**model_args, 'static_size': 2 if use_statics else 0}).to(device)
     optimizer = optimizer_fn(model)
     
     # Training tracking
@@ -845,7 +870,9 @@ def test_cluster_from_csv(
             snow_model=snow_model,
             parameter_limits=limits,
             pred_length=pred_length,
-            device=device
+            device=device,
+            use_statics=use_statics,
+            static_stats=static_stats
         )
         train_losses.append(train_loss)
         
@@ -857,7 +884,9 @@ def test_cluster_from_csv(
             snow_model=snow_model,
             parameter_limits=limits,
             pred_length=pred_length,
-            device=device
+            device=device,
+            use_statics=use_statics,
+            static_stats=static_stats
         )
         val_losses.append(val_loss)
         
@@ -873,6 +902,7 @@ def test_cluster_from_csv(
             torch.save({
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
+                'static_stats': static_stats,
                 'train_loss': train_loss,
                 'val_loss': val_loss,
             }, f"{save_path}/{exp_name}_best.pth")
@@ -896,7 +926,9 @@ def test_cluster_from_csv(
         snow_model=snow_model,
         parameter_limits=limits,
         pred_length=pred_length,
-        device=device
+        device=device,
+        use_statics=use_statics,
+        static_stats=static_stats
     )
     
     print(f"Test Loss: {test_loss:.6f}")

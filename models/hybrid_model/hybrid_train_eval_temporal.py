@@ -12,6 +12,8 @@ import torch.nn.functional as F
 
 from tqdm import tqdm
 
+from utils import compute_static_stats
+
 
 def load_forcing(path):
     """Load forcing data from zarr file."""
@@ -50,7 +52,11 @@ def reshape_sequences(x, y, seq_length, date_array, full_date_array, in_org, wte
     in_org_seq = np.zeros((n_seq, seq_length, 2))
     wteq_seq = np.zeros((n_seq, pred_length))
     
-    for i, idx in enumerate(range(0, n_samples - seq_length, stride)):
+    # range(n_seq) (not range(0, n_samples - seq_length, stride)): the latter
+    # yields one window fewer than n_seq whenever (n_samples - seq_length) is a
+    # multiple of stride, leaving an all-zero window in the arrays.
+    for i in range(n_seq):
+        idx = i * stride
         x_seq[i] = x[idx:idx + seq_length]
         date_seq[i, :, 0] = date_array[idx:idx + seq_length]
         full_date_seq[i] = full_date_array[idx:idx + seq_length] # <-- ADDED
@@ -258,13 +264,16 @@ def train_regional_model(model_class,
                         device="cuda:7", 
                         seed=None,
                         train_fn=None, 
-                        eval_fn=None):
+                        eval_fn=None,
+                        use_statics=True):
     """
     Train regional model using the train and eval functions from hybrid_train_eval_spatial.py
     
     Args:
         train_fn: train() function from hybrid_train_eval_spatial.py
         eval_fn: eval() from the same file as train_fn
+        use_statics: if True the LSTM also receives latitude/elevation, normalized
+            with the training-site mean/std (SNOW-17 always gets the raw values)
     """
     os.makedirs(save_path, exist_ok=True)
     
@@ -309,7 +318,8 @@ def train_regional_model(model_class,
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
     
     # Model
-    model = model_class(**model_args).to(device)
+    static_stats = compute_static_stats(train_ds.statics) if use_statics else None
+    model = model_class(**{**model_args, 'static_size': 2 if use_statics else 0}).to(device)
     optimizer = Adam(model.parameters(), lr=learning_rate)
     
     print(f"Model: {sum(p.numel() for p in model.parameters())} params\n")
@@ -322,9 +332,11 @@ def train_regional_model(model_class,
     
     for epoch in range(epochs):
         train_loss = train_fn(model, optimizer, train_loader, snow_model,
-                             param_limits, pred_length, device)
+                             param_limits, pred_length, device,
+                             use_statics=use_statics, static_stats=static_stats)
         val_loss, _, _, _, _ = eval_fn(model, optimizer, val_loader, snow_model,
-                                       param_limits, pred_length, device)
+                                       param_limits, pred_length, device,
+                                       use_statics=use_statics, static_stats=static_stats)
         
         train_losses.append(train_loss)
         val_losses.append(val_loss)
@@ -336,6 +348,8 @@ def train_regional_model(model_class,
             best_epoch = epoch
             counter = 0
             torch.save(model.state_dict(), f"{save_path}/{experiment_name}_best.pth")
+            if static_stats is not None:
+                torch.save(static_stats, f"{save_path}/{experiment_name}_static_stats.pt")
             print(" ★")
         else:
             counter += 1
@@ -348,7 +362,9 @@ def train_regional_model(model_class,
     model.load_state_dict(torch.load(f"{save_path}/{experiment_name}_best.pth"))
     test_loss, test_obs, test_preds, _, _ = eval_fn(model, optimizer, test_loader,
                                                      snow_model, param_limits,
-                                                     pred_length, device)
+                                                     pred_length, device,
+                                                     use_statics=use_statics,
+                                                     static_stats=static_stats)
     
     print(f"\nBest: Epoch {best_epoch+1}, Val: {best_val_loss:.6f}, Test: {test_loss:.6f}\n")
     
@@ -376,6 +392,7 @@ def train_regional_model(model_class,
     return {
         'experiment_name': experiment_name,
         'seed': seed,
+        'use_statics': use_statics,
         'best_epoch': best_epoch + 1,
         'best_val_loss': best_val_loss,
         'test_loss': test_loss,

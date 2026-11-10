@@ -26,7 +26,11 @@ def reshape_data(x, y, seq_length, date_array, in_org, wteq, stride=5, pred_leng
     in_org_new = np.zeros(((num_samples - seq_length) // stride + 1, seq_length, 2))  
     wteq_new = np.zeros(((num_samples - seq_length) // stride + 1, pred_length))  
 
-    for i, idx in enumerate(range(0, num_samples - seq_length, stride)):
+    # iterate over all (num_samples - seq_length) // stride + 1 windows; the previous
+    # range(0, num_samples - seq_length, stride) left the last row all zeros
+    # whenever (num_samples - seq_length) was a multiple of stride.
+    for i in range((num_samples - seq_length) // stride + 1):
+        idx = i * stride
         x_new[i, :, :] = x[idx:idx + seq_length, :]
         dates_new[i, :] = date_array[idx:idx + seq_length, :]
         in_org_new[i, :] = in_org[idx:idx + seq_length, :]
