@@ -94,6 +94,8 @@ def main():
     ap.add_argument("--lstm-dtype", choices=["float32", "float64"], default="float32")
     ap.add_argument("--no-statics", action="store_true")
     ap.add_argument("--train-step", action="store_true", help="also time forward+backward of the hybrid")
+    ap.add_argument("--snow-backend", choices=["torch", "fused"], default="torch",
+                    help="SNOW-17 time loop: PyTorch reference (default) or the compiled fused loop")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
@@ -109,7 +111,7 @@ def main():
 
     lstm = rc.build_model("hybrid", 4, args.hidden_size, use_st).to(device=device, dtype=dt).eval()
     base = rc.build_model("baseline", 4, args.hidden_size, use_st).to(device=device, dtype=dt).eval()
-    snow = rc.build_snow_model()
+    snow = rc.build_snow_model(args.snow_backend)
 
     rng = np.random.default_rng(args.seed)
     doy = (np.arange(T)[None, :] + rng.integers(0, 365, (B, 1))) % 365 + 1
@@ -167,7 +169,8 @@ def main():
                    "mean_ms_per_sample": m / B, "samples_per_s": B / (m / 1e3)}
     out = {"hardware": info,
            "protocol": {"batch_size": B, "seq_length": T, "hidden_size": args.hidden_size,
-                        "lstm_dtype": args.lstm_dtype, "snow17_dtype": "float64", "statics": use_st,
+                        "lstm_dtype": args.lstm_dtype, "snow17_dtype": "float64",
+                        "snow17_backend": args.snow_backend, "statics": use_st,
                         "warmup": args.warmup, "reps": args.reps, "timer": "perf_counter + cuda.synchronize",
                         "mode": "inference (torch.no_grad)" + (" + train step" if args.train_step else "")},
            "results": rows,

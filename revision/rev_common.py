@@ -376,8 +376,12 @@ def count_params(model) -> int:
 # --------------------------------------------------------------------------------------
 # SNOW-17
 # --------------------------------------------------------------------------------------
-def build_snow_model():
+def build_snow_model(backend: str = "torch"):
     """Differentiable SNOW-17 with per-sample lat/elev.
+
+    ``backend='torch'`` (default) is the PyTorch reference loop; ``backend='fused'`` is the
+    opt-in compiled time loop with a hand-written adjoint (same equations, see
+    ``models/hybrid_model/src/snow17_fused`` and ``tests/test_snow17_fused.py``).
 
     The A1 version of ``SNOW17Diff`` is natively batched (``(batch, seq)`` forcings and
     parameters, ``(batch,)`` lat/elev) and is called directly, as in the A1 run scripts.
@@ -391,6 +395,8 @@ def build_snow_model():
     import torch
     from src.diff_snow17 import SNOW17Diff  # noqa: E402
 
+    if backend != "torch":
+        return SNOW17Diff(backend=backend)
     model = SNOW17Diff()
     if "return_outflow" in inspect.signature(model.forward).parameters:  # A1 batched version
         return model
@@ -435,6 +441,8 @@ class RunConfig:
     deterministic: bool = True
     device: str = "cuda:0"
     num_workers: int = 0
+    snow_backend: str = "torch"         # torch (reference) | fused (compiled loop, opt-in)
+    fast_loader: str = "off"            # off (torch DataLoader) | cpu | gpu (batched indexing)
     skip_test: bool = False
     save_val_predictions: bool = False
     statics_mean: List[float] = field(default_factory=lambda: [0.0, 0.0])
@@ -520,9 +528,71 @@ def step_fn(cfg: RunConfig):
 # --------------------------------------------------------------------------------------
 # Train / evaluate
 # --------------------------------------------------------------------------------------
+class FastBatchLoader:
+    """Drop-in replacement for ``DataLoader(ds, batch_size, shuffle, generator=g)`` on the
+    in-memory window datasets (SnotelDataset / TemporalRegionalDataset).
+
+    * A batch is built with one indexing operation per tensor instead of ``batch_size``
+      ``__getitem__`` calls plus collation.
+    * The day of year of every window is computed once here (with
+      ``day_of_year_from_batch``, i.e. the same values) and yielded in place of the date
+      tensor, which removes a GPU -> CPU -> GPU round trip per batch.
+    * ``device`` (e.g. ``'cuda:0'``) optionally moves the whole dataset to that device up
+      front (about 10 kB per 365-day window).
+
+    The batch composition and order are identical to the DataLoader's for the same
+    generator: the same torch samplers are used and, like ``DataLoader.__iter__``, one
+    int64 is drawn from the generator at the start of every epoch
+    (``tests/test_fast_loader.py`` checks this against the installed torch).
+    """
+
+    def __init__(self, ds, batch_size: int, shuffle: bool, generator=None, device=None):
+        import torch
+        from torch.utils.data import BatchSampler, RandomSampler, SequentialSampler
+
+        self.device = None if device in (None, "cpu") else torch.device(device)
+        # prepared tensors are cached on the dataset (train/val/predict loaders share them)
+        cache = ds.__dict__.setdefault("_fast_loader_tensors", {})
+        key = str(self.device)
+        if key not in cache:
+            # SnotelDataset: date_array (ns timestamps); TemporalRegionalDataset: dates (doy)
+            d = ds.date_array if hasattr(ds, "date_array") else ds.dates
+            doy = torch.empty(d.shape[:2], dtype=torch.float32)
+            for i in range(0, len(d), 16384):
+                doy[i:i + 16384] = day_of_year_from_batch(d[i:i + 16384]).float()
+            tensors = [ds.x, ds.y, ds.station_ids, doy, ds.in_org, ds.wteq, ds.statics]
+            if len({len(t) for t in tensors}) != 1 or len(doy) != len(ds):
+                raise ValueError("dataset tensors have inconsistent lengths")
+            if self.device is not None:
+                tensors = [t.to(self.device) for t in tensors]
+            cache[key] = tensors
+        self.tensors = cache[key]
+        self.generator = generator
+        self.dataset = ds
+        sampler = RandomSampler(ds, generator=generator) if shuffle else SequentialSampler(ds)
+        self.batch_sampler = BatchSampler(sampler, batch_size, drop_last=False)
+
+    def __len__(self):
+        return len(self.batch_sampler)
+
+    def __iter__(self):
+        import torch
+
+        if self.generator is not None:  # DataLoader draws its base seed here
+            torch.empty((), dtype=torch.int64).random_(generator=self.generator)
+        for idx in self.batch_sampler:
+            idx = torch.as_tensor(idx, dtype=torch.long, device=self.device)
+            yield tuple(t.index_select(0, idx) for t in self.tensors)
+
+
 def make_loader(ds, cfg: RunConfig, shuffle: bool):
     from torch.utils.data import DataLoader
 
+    if cfg.fast_loader != "off":
+        if cfg.fast_loader not in ("cpu", "gpu"):
+            raise ValueError("fast_loader must be off, cpu or gpu")
+        return FastBatchLoader(ds, cfg.batch_size, shuffle, generator=make_generator(cfg.seed),
+                               device=cfg.device if cfg.fast_loader == "gpu" else None)
     return DataLoader(ds, batch_size=cfg.batch_size, shuffle=shuffle, num_workers=cfg.num_workers,
                       worker_init_fn=seed_worker, generator=make_generator(cfg.seed),
                       drop_last=False)
@@ -635,7 +705,7 @@ def fit_and_evaluate(train_ds, val_ds, test_ds, sites_train, sites_val, sites_te
     n_forc = len(FORCING_SETS[cfg.forcings])
     model = build_model(cfg.model_kind, n_forc, cfg.hidden_size, cfg.use_statics, cfg.param_mode,
                         cfg.pred_length, cfg.baseline_arch, cfg.legacy_relu).to(cfg.device)
-    snow = build_snow_model() if cfg.model_kind == "hybrid" else None
+    snow = build_snow_model(cfg.snow_backend) if cfg.model_kind == "hybrid" else None
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     train_loader = make_loader(train_ds, cfg, shuffle=True)
     val_loader = make_loader(val_ds, cfg, shuffle=False)
@@ -739,6 +809,15 @@ def add_common_args(ap):
     ap.add_argument("--non-deterministic", action="store_true")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--num-workers", type=int, default=0)
+    ap.add_argument("--torch-threads", type=int, default=0,
+                    help="torch.set_num_threads(N) (0 = leave torch's default). On many-core "
+                         "shared machines the default makes small CPU tensor ops very slow.")
+    ap.add_argument("--snow-backend", choices=["torch", "fused"], default="torch",
+                    help="SNOW-17 time loop: PyTorch reference (default) or the compiled fused "
+                         "loop with hand-written adjoint (much faster; needs nvcc/g++ once)")
+    ap.add_argument("--fast-loader", choices=["off", "cpu", "gpu"], default="off",
+                    help="batched-indexing loader with the same batch order as the DataLoader; "
+                         "'gpu' also preloads the windows to --device")
     ap.add_argument("--skip-test", action="store_true",
                     help="never touch the test set (use for hyper-parameter sweeps)")
     ap.add_argument("--save-val-predictions", action="store_true")
@@ -746,6 +825,10 @@ def add_common_args(ap):
 
 
 def cfg_from_args(args) -> RunConfig:
+    if getattr(args, "torch_threads", 0) > 0:
+        import torch
+
+        torch.set_num_threads(args.torch_threads)
     return RunConfig(
         model_kind=args.model, param_mode=args.param_mode, collapse=args.collapse,
         forcings=args.forcings, use_statics=not args.no_statics, baseline_arch=args.baseline_arch,
@@ -753,7 +836,8 @@ def cfg_from_args(args) -> RunConfig:
         stride=args.stride, pred_length=args.pred_length, batch_size=args.batch_size, lr=args.lr,
         weight_decay=args.weight_decay, epochs=args.epochs, patience=args.patience,
         clip_grad=args.clip_grad, seed=args.seed, deterministic=not args.non_deterministic,
-        device=args.device, num_workers=args.num_workers, skip_test=args.skip_test,
+        device=args.device, num_workers=args.num_workers, snow_backend=args.snow_backend,
+        fast_loader=args.fast_loader, skip_test=args.skip_test,
         save_val_predictions=args.save_val_predictions)
 
 
