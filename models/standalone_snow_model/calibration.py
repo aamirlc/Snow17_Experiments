@@ -1,200 +1,160 @@
-""" Calibrating SNOW17 for SNOTEL sites """
+""" Calibrating SNOW17 for SNOTEL sites (Experiment 1 benchmark).
+
+Chronological split: the first ``split_ratio`` (default 0.8) of the gap-removed
+record is the calibration period, the remaining 20 % is the evaluation (test)
+period. SCE-UA with an RMSE objective.
+
+Fixes relative to the originally published run:
+  * parameters are unpacked in the order they are DECLARED in ``SpotSetup``
+    (spotpy hands them over in that order); previously ``simulation`` assumed
+    (scf, uadj, mfmax, mfmin, ...) and so searched wrong ranges;
+  * ``self.cal_*`` attributes exist (they had been commented out);
+  * the 80/10/10 validation/test split is replaced by the 80/20 split that was
+    actually used for evaluation.
+"""
 
 import argparse
-import spotpy
+import contextlib
+import io
+import os
+import sys
+
 import numpy as np
 import pandas as pd
+import spotpy
 import xarray as xr
-from matplotlib import pyplot as plt
-from spotpy.parameter import Uniform
 from spotpy.objectivefunctions import rmse
-from src.snow17 import snow17  
-from src.utils import nse 
+from spotpy.parameter import Uniform, get_parameters_array
+
+import importlib.util  # noqa: E402
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-# TODO Gapfill all ds -- done sort of 
-# TODO remove all the unnecessary parameters from src/snow17.py
-# TODO gitignore manage
-# TODO Plot the change in RMSE vs iterations -- not needed 
-# TODO keep the calibration.py inside the src and write a simple script to run the calibration script or
-# TODO keep the calibration class in a separate file inside src, and do the instantiation of the object outside in a separate script
+def _load(name, rel):
+    # loaded by path: the hybrid model also has a top-level package called `src`
+    spec = importlib.util.spec_from_file_location(name, os.path.join(_HERE, rel))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+snow17 = _load("standalone_snow17", "src/snow17.py").snow17
+_utils = _load("standalone_utils", "src/utils.py")
+nse = _utils.nse
+
+# SCE-UA settings of the published run
+SCEUA_KWARGS = dict(ngs=7, kstop=5, peps=0.1, pcento=0.01)
+NMF = 0.15
+MBASE = 0.0
+DT = 24
+
+
+def load_site(zarr_path):
+    """Gap-removed daily record: dates (datetime), precip (mm), tair (degC), swe (mm)."""
+    df = xr.open_zarr(zarr_path).to_dataframe().dropna()
+    dates = df.index.to_pydatetime() if isinstance(df.index, pd.DatetimeIndex) \
+        else pd.DatetimeIndex(df.index.get_level_values('datetime')).to_pydatetime()
+    return (np.asarray(dates), df['PRCPSA'].values * 1000.0, df['TAVG'].values,
+            df['WTEQ'].values * 1000.0)
 
 
 class SpotSetup(object):
 
     """Calibration setup class"""
 
-    #TODO Try to find better bounds
-
+    # NOTE: spotpy orders parameters as declared here. ``PARAM_NAMES`` is derived
+    # from the declarations and is what ``simulation`` unpacks against.
     scf = Uniform(low=0.7, high=1.6)
     mfmax = Uniform(low=0.6, high=2.5)
     mfmin = Uniform(low=0.05, high=0.59)
-    uadj = Uniform(low=0.05, high=0.20) # Anderson 2006
-    #nmf = Uniform(low=0.05, high=0.30) # set to 0.15 NOAA guide plus anderson 
-    tipm = Uniform(low=0.1, high=1.0) # Anderson 2006 # set to 0.1 for now, minor params
-    plwhc = Uniform(low=0, high=0.4) # Anderson 2006
-    # pxtemp = Uniform(low=0, high=2) this thing is not needed
-    #mbase = 0.0 set constant # this was done afterwards (for the hybrid models only) - need to fix that
+    uadj = Uniform(low=0.05, high=0.20)  # Anderson 2006
+    tipm = Uniform(low=0.1, high=1.0)  # Anderson 2006
+    plwhc = Uniform(low=0, high=0.4)  # Anderson 2006
     pxtemp1 = Uniform(low=-3, high=0)
     pxtemp2 = Uniform(low=0, high=3)
-    
-    def __init__(self, zarr_path, latitude, elevation, obj_func=None, split_ratio=0.6):
-        
+    # nmf (0.15) and mbase (0.0) are fixed
+
+    def __init__(self, data, latitude, elevation, obj_func=None, split_ratio=0.8):
+        """data: (dates, precip_mm, tair_C, swe_mm) from :func:`load_site` (or a zarr path)."""
+        if isinstance(data, (str, os.PathLike)):
+            data = load_site(data)
         self.obj_func = obj_func
         self.latitude = latitude
         self.elevation = elevation
         self.split_ratio = split_ratio
+        self.date, self.pr, self.tair, self.true_obs = data
 
-        # Load data
+        n = len(self.date)
+        k = int(n * split_ratio)
+        self.split_index = k
+        self.cal_date, self.cal_pr, self.cal_tair, self.cal_true_obs = (
+            self.date[:k], self.pr[:k], self.tair[:k], self.true_obs[:k])
+        self.test_date, self.test_pr, self.test_tair, self.test_true_obs = (
+            self.date[k:], self.pr[k:], self.tair[k:], self.true_obs[k:])
 
-        climatefile = xr.open_zarr(zarr_path).to_dataframe()
-        climatefile = climatefile.dropna().reset_index()
+    def param_names(self):
+        return [str(n) for n in get_parameters_array(self)['name']]
 
-        # Data stores
+    def named_params(self, x):
+        names = list(getattr(x, '_fields', None) or self.param_names())  # spotpy passes a namedtuple
+        assert len(names) == len(x) == 8, names
+        return dict(zip(names, (float(v) for v in x)))
 
-        self.pr, self.tair, self.date, self.true_obs = [], [], [], []
-        
-        for _, row in climatefile.iterrows():
-            self.date.append(row['datetime'].to_pydatetime())
-            self.pr.append(row['PRCPSA'] * 1000)
-            self.tair.append(row['TAVG'])
-            self.true_obs.append(row['WTEQ'] * 1000)
-
-        data_length = len(self.date)
-        split_index = int(data_length * self.split_ratio)
-        test_index = int(data_length * (self.split_ratio + (1 - self.split_ratio) / 2))
-
-        self.train_date = self.date[:split_index]
-        self.train_pr = self.pr[:split_index]
-        self.train_tair = self.tair[:split_index]
-        self.train_true_obs = self.true_obs[:split_index]
-
-        self.val_date = self.date[split_index:test_index]
-        self.val_pr = self.pr[split_index:test_index]
-        self.val_tair = self.tair[split_index:test_index]
-        self.val_true_obs = self.true_obs[split_index:test_index]
-
-        self.test_date = self.date[test_index:]
-        self.test_pr = self.pr[test_index:]
-        self.test_tair = self.tair[test_index:]
-        self.test_true_obs = self.true_obs[test_index:]
-
-        # self.cal_date = self.date[:split_index]
-        # self.cal_pr = self.pr[:split_index]
-        # self.cal_tair = self.tair[:split_index]
-        # self.cal_true_obs = self.true_obs[:split_index]
-
-        # self.val_date = self.date[split_index:]
-        # self.val_pr = self.pr[split_index:]
-        # self.val_tair = self.tair[split_index:]
-        # self.val_true_obs = self.true_obs[split_index:]
-
-
-    def simulation(self, x, validation=False):
-        
-        """Snow 17 simulation run"""
-
-        if validation:
-            date, pr, tair = self.test_date, self.test_pr, self.test_tair
-        else:
-            date, pr, tair = self.cal_date, self.cal_pr, self.cal_tair
-
-        # scf, uadj, mfmax, mfmin, nmf, tipm, plwhc, pxtemp1, pxtemp2 = x
-
-        scf, uadj, mfmax, mfmin, tipm, plwhc, pxtemp1, pxtemp2 = x
-        swe, out = snow17(date, pr, tair, lat=self.latitude, elevation=self.elevation, dt=
-                          24, uadj=uadj,
-                          scf=scf, mbase=0, mfmax=mfmax, mfmin=mfmin, tipm=tipm, nmf=0.15,
-                          plwhc=plwhc, pxtemp1=pxtemp1, pxtemp2=pxtemp2)
-
+    def run(self, x, period='cal'):
+        """Run SNOW-17 on the 'cal' or 'test' period (fresh state at the period start)."""
+        p = self.named_params(x)
+        date, pr, tair = ((self.test_date, self.test_pr, self.test_tair) if period == 'test'
+                          else (self.cal_date, self.cal_pr, self.cal_tair))
+        swe, out = snow17(date, pr, tair, lat=self.latitude, elevation=self.elevation, dt=DT,
+                          scf=p['scf'], uadj=p['uadj'], mbase=MBASE, mfmax=p['mfmax'],
+                          mfmin=p['mfmin'], tipm=p['tipm'], nmf=NMF, plwhc=p['plwhc'],
+                          pxtemp1=p['pxtemp1'], pxtemp2=p['pxtemp2'])
         return swe
 
+    def simulation(self, x, validation=False):
+        """Snow 17 simulation run (spotpy interface); parameters in declared order"""
+        return self.run(x, 'test' if validation else 'cal')
+
     def evaluation(self, validation=False):
-
-        """ Observations """
-
         return self.test_true_obs if validation else self.cal_true_obs
 
     def objectivefunction(self, simulation, evaluation, params=None):
-
-        """ Calculate objective """
-
         if not self.obj_func:
-            like = rmse(evaluation, simulation)
-        else:
-            like = self.obj_func(evaluation, simulation)
-        return like
-
-def plot_results(sim_cal, obs_cal, sim_val, obs_val, cal_date, val_date, zarr_path):
-    
-    """Create calibration and validation plots."""
-
-    plt.figure(figsize=(10, 6))
-    # Plot Calibration Results
-    plt.plot(cal_date, obs_cal, 'r.', markersize=3, label='Observed')
-    plt.plot(cal_date, sim_cal, color='black', linestyle='solid', label='Simulated')
-    # Plot Validation Results # TODO validation plot in a different color works but make it nicer
-    #plt.plot(val_date, obs_val, 'g.', markersize=3, label='Observed (Test)')
-    #plt.plot(val_date, sim_val, label='Simulated (Test)', color='orange', linestyle='solid')
-    # Title and labels
-    plt.title('Calibration Results - Beaver Reservoir Oregon') #FIXME use a csv to get the names automatically
-    plt.xlabel('Date')
-    plt.ylabel('SWE (mm)')
-    plt.legend(loc='upper right')
-    plt.grid(True)
-    plt.savefig(f'plots/{str(zarr_path)[5:-5]}.png') #FIXME fixme???
-
-def main(zarr_path, reps, split_ratio, savefig=False):
-
-    """Calibration run"""
-
-    locations = pd.read_csv('snotel_locations.csv')
-    location_row = locations[locations['paths'] == zarr_path[5:-5]]
-    latitude = location_row['latitude'].values[0]
-    elevation = location_row['elevation'].values[0]
-
-    setup = SpotSetup(zarr_path, latitude, elevation, spotpy.objectivefunctions.rmse, split_ratio=split_ratio)
-    sampler = spotpy.algorithms.sceua(setup, dbname=f'model_runs/SCEUA_{zarr_path[5:-5]}', dbformat='csv', save_sim=False)     #TODO fix database name                               
-
-    rep = reps
-
-    sampler.sample(rep, ngs=7, kstop=5, peps=0.1, pcento=0.01)
-    results = spotpy.analyser.load_csv_results(f'model_runs/SCEUA_{zarr_path[5:-5]}')
-
-    # optimum parameters
-
-    opt_param = spotpy.analyser.get_best_parameterset(results, maximize=False)
-    np.savetxt(f'opt_params/{str(zarr_path)[5:-5]}.csv', opt_param, delimiter=",") 
-
-    opt_pars = np.genfromtxt(f'opt_params/{str(zarr_path)[5:-5]}.csv', delimiter=',') 
-
-    # test and calculate the nse
-
-    sim_cal = setup.simulation(opt_pars)
-    obs_cal = setup.evaluation(validation=False)
-
-    sim_test = setup.simulation(opt_pars, validation=True) 
-    obs_test = setup.evaluation(validation=True)
-
-    metric = nse(obs_test, sim_test)
-    cal_metric = nse(obs_cal, sim_cal)
-
-    print(f'\nCalibration NSE: {cal_metric:.4f}\nValidation NSE: {metric:.4f}')
-
-    if savefig:
-        plot_results(sim_cal, obs_cal, sim_test, obs_test, setup.cal_date, setup.test_date, zarr_path)
-    else: 
-        pass
-
-if __name__ == "__main__": #FIXME savefig argument
-    parser = argparse.ArgumentParser(description='Run simulations.')
-    parser.add_argument('zarr_path', type=str, help='Path to the Zarr file.')
-    parser.add_argument('--reps', type=int, default=5000, help='Number of repetitions of the calibration algorithm.')
-    parser.add_argument('--split_ratio', type=float, default=0.8, help='Train test split ratio (default=0.8).')
-    parser.add_argument('--savefig', type=bool, default=False, help='Save plots.')
-    
-
-    args = parser.parse_args()
-    main(args.zarr_path, args.reps, args.split_ratio, args.savefig)
+            return rmse(evaluation, simulation)
+        return self.obj_func(evaluation, simulation)
 
 
+def calibrate(setup, reps=5000, seed=0, dbname='sceua_tmp'):
+    """Run SCE-UA (seeded); returns (best params in declared order, best RMSE, n_evaluations)."""
+    np.random.seed(seed)
+    sampler = spotpy.algorithms.sceua(setup, dbname=dbname, dbformat='ram', save_sim=False)
+    sampler.sample(reps, **SCEUA_KWARGS)
+    res = sampler.getdata()
+    best = spotpy.analyser.get_best_parameterset(res, maximize=False)[0]
+    names = setup.param_names()
+    x = np.array([best[i] for i in range(len(names))], dtype=float)
+    like = np.asarray(res['like1'], dtype=float)
+    return x, float(np.nanmin(like)), int(len(like))
+
+
+def main(zarr_path, latitude, elevation, reps, split_ratio, out_csv=None):
+    setup = SpotSetup(zarr_path, latitude, elevation, rmse, split_ratio=split_ratio)
+    x, best_rmse, nrep = calibrate(setup, reps)
+    if out_csv:
+        pd.DataFrame([x], columns=setup.param_names()).to_csv(out_csv, index=False)
+    sim_cal, sim_test = setup.run(x, 'cal'), setup.run(x, 'test')
+    print(f'\nCalibration NSE: {nse(setup.cal_true_obs, sim_cal):.4f}\n'
+          f'Test NSE: {nse(setup.test_true_obs, sim_test):.4f}  (evals={nrep}, rmse={best_rmse:.3f})')
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description='Calibrate SNOW-17 at one site.')
+    parser.add_argument('zarr_path', type=str)
+    parser.add_argument('--lat', type=float, required=True)
+    parser.add_argument('--elev', type=float, required=True, help='metres')
+    parser.add_argument('--reps', type=int, default=5000)
+    parser.add_argument('--split_ratio', type=float, default=0.8)
+    parser.add_argument('--out_csv', type=str, default=None)
+    a = parser.parse_args()
+    main(a.zarr_path, a.lat, a.elev, a.reps, a.split_ratio, a.out_csv)

@@ -234,8 +234,10 @@ def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0,
 
         # Snow cover is ripe when both (deficit=0) & (w_q = w_qx)
         if w_i > 0.0:
-            # initially it was (qw + w_q) changed it to qw (think i've fixed it)
-            if qw > ((deficit * (1 + plwhc)) + w_qx):
+            # Anderson (2006) / Hamman et al. (2018) ripeness test: all liquid
+            # water in the pack (new input qw plus water already held, w_q)
+            # is compared with the pack's retention capacity.
+            if (qw + w_q) > ((deficit * (1 + plwhc)) + w_qx):
                 # THEN the snow is RIPE
                 # Excess liquid water (mm)
                 e = qw + w_q - w_qx - (deficit * (1 + plwhc))
@@ -244,8 +246,7 @@ def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0,
                 # decreased
                 w_i = w_i + deficit
                 deficit = 0.0
-            # fixed this too!!
-            elif qw >= deficit and (qw <= ((deficit * (1 + plwhc)) + w_qx)):
+            elif qw >= deficit:
                 # THEN the snow is NOT yet ripe, but ice is being melted
                 e = 0.0
                 w_q = w_q + qw - deficit
@@ -263,8 +264,12 @@ def snow17(time, prec, tair, lat=50, elevation=0, dt=24, scf=1.0,
                 deficit = deficit - qw
             swe = w_i + w_q
         else:
+            # No ice left: all liquid water leaves the pack and the liquid
+            # water / heat deficit states are cleared (mass conserving).
             e = qw
             swe = 0
+            w_q = 0.0
+            deficit = 0.0
 
         if deficit == 0:
             ait = 0

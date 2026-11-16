@@ -1,12 +1,11 @@
 """Differentiable SNOW-17 vs the standalone (numpy) SNOW-17 on synthetic forcing.
 
-The differentiable model is run with ripe_condition="standalone" and
-rain_snow="linear" so that it implements exactly the same equations as
-models/standalone_snow_model/src/snow17.py. The only remaining (intentional)
-difference is that the differentiable model empties the liquid-water store when
-the ice is gone, whereas the standalone keeps a stale w_q (see
-test_standalone_keeps_stale_liquid_water). Sequences are therefore compared up
-to the first complete melt-out when snow re-accumulates afterwards.
+The differentiable model is run with ripe_condition="anderson" and
+rain_snow="linear", which must implement exactly the same equations as the
+(fixed) standalone model in models/standalone_snow_model/src/snow17.py: Anderson
+ripeness test (qw + w_q), linear rain-snow ramp, and liquid water / heat deficit
+cleared at melt-out. Full series (including re-accumulation after melt-out)
+are compared, for fixed parameters and for a sweep of random parameter sets.
 """
 import numpy as np
 import pytest
@@ -14,7 +13,8 @@ import torch
 
 from conftest import SNOW17Diff, dates_from, doy, run_diff, run_standalone
 
-ATOL = 1e-8  # mm
+ATOL = 1e-9  # mm
+MODEL = SNOW17Diff(ripe_condition="anderson", rain_snow="linear")
 
 
 def _scenarios():
@@ -46,90 +46,128 @@ def _scenarios():
 SCENARIOS = _scenarios()
 
 
-def _first_meltout(swe):
-    """Index of the first zero-SWE day after snow has been present (or len)."""
-    started = np.cumsum(swe > 0) > 0
-    idx = np.where(started & (swe == 0))[0]
-    return idx[0] if len(idx) else len(swe)
-
-
-@pytest.mark.parametrize("lat", [40.0, 60.0])
+@pytest.mark.parametrize("elev", [800.0, 3200.0])
+@pytest.mark.parametrize("lat", [40.0, 53.9, 54.0, 60.0])
 @pytest.mark.parametrize("name", list(SCENARIOS))
-def test_swe_matches_standalone(name, lat):
+def test_swe_matches_standalone(name, lat, elev):
+    """Full series (SWE and outflow) identical, including re-accumulation after melt-out."""
     dates, p, t = SCENARIOS[name]
-    swe_ref, out_ref = run_standalone(dates, p, t, lat=lat, elevation=2500.0)
-    swe, out = run_diff(dates, p, t, lat=lat, elevation=2500.0)
-
-    k = _first_meltout(swe_ref)
-    reaccumulates = k < len(swe_ref) and (swe_ref[k:] > 0).any()
-    stop = k + 1 if reaccumulates else len(swe_ref)
-    np.testing.assert_allclose(swe[:stop], swe_ref[:stop], atol=ATOL, rtol=0)
-    # outflow identical up to and including the melt-out day
-    np.testing.assert_allclose(out[:k + 1], out_ref[:k + 1], atol=ATOL, rtol=0)
+    swe_ref, out_ref = run_standalone(dates, p, t, lat=lat, elevation=elev)
+    swe, out = run_diff(dates, p, t, lat=lat, elevation=elev, model=MODEL)
+    np.testing.assert_allclose(swe, swe_ref, atol=ATOL, rtol=0)
+    np.testing.assert_allclose(out, out_ref, atol=ATOL, rtol=0)
     assert swe_ref.max() > 50  # scenario actually builds a snowpack
+
+
+def _random_params(rng):
+    return dict(scf=rng.uniform(0.7, 1.6), mfmax=rng.uniform(0.6, 2.5), mfmin=rng.uniform(0.05, 0.59),
+                uadj=rng.uniform(0.05, 0.20), tipm=rng.uniform(0.1, 1.0), plwhc=rng.uniform(0, 0.4),
+                pxtemp1=rng.uniform(-3, 0), pxtemp2=rng.uniform(0, 3))
+
+
+def test_random_parameter_sweep_matches_standalone():
+    """>= 40 random parameter sets inside the calibration bounds x all scenarios x 2 elevations x
+    lat < / >= 54: max abs difference < 1e-9 mm in SWE and outflow."""
+    rng = np.random.default_rng(2024)
+    n = 0
+    worst = 0.0
+    for k in range(48):
+        params = _random_params(rng)
+        elev = (700.0, 3000.0)[k % 2]
+        lat = (38.0, 61.0)[(k // 2) % 2]
+        for name, (dates, p, t) in SCENARIOS.items():
+            swe_ref, out_ref = run_standalone(dates, p, t, lat=lat, elevation=elev, **params)
+            swe, out = run_diff(dates, p, t, lat=lat, elevation=elev, model=MODEL, **params)
+            worst = max(worst, np.abs(swe - swe_ref).max(), np.abs(out - out_ref).max())
+            n += 1
+    assert n >= 40 * len(SCENARIOS)
+    assert worst < ATOL, worst
 
 
 def test_scenarios_cover_the_branches():
     """The synthetic scenarios exercise melt-out, rain-on-snow and the refreeze branch."""
     d, p, t = SCENARIOS["warm_melt"]
-    swe, _ = run_diff(d, p, t)
+    swe, _ = run_diff(d, p, t, model=MODEL)
     assert swe[-1] == 0 and swe.max() > 100
     d, p, t = SCENARIOS["rain_on_snow"]
     assert (p * np.clip((t - (-1.0)) / 3.0, 0, 1) > 6).any()  # rain > 0.25 * dt
-    # refreeze: on warm dry days during the deficit period melt refreezes, SWE unchanged
     d, p, t = SCENARIOS["refreeze_heat_deficit"]
-    swe, out = run_diff(d, p, t)
+    swe, out = run_diff(d, p, t, model=MODEL)
     warm_dry = np.where((t > 0) & (p == 0))[0]
     assert len(warm_dry) > 0
     np.testing.assert_allclose(swe[warm_dry], swe[warm_dry - 1], atol=1e-10)
     assert np.all(out[warm_dry] == 0)
 
 
-def test_full_series_with_reaccumulation_differs_only_by_stale_liquid_water():
-    """Alternating case run in full: identical until the first melt-out; afterwards the
-    standalone carries stale w_q. Patching the standalone to reset w_q at melt-out
-    (a local copy, the repository file is untouched) makes the full series identical."""
-    import importlib.util
-    import pathlib
-    import tempfile
-    from conftest import STANDALONE_FILE, PARAMS, DT
-
-    src = pathlib.Path(STANDALONE_FILE).read_text()
-    patched = src.replace("            e = qw\n            swe = 0\n",
-                          "            e = qw\n            swe = 0\n            w_q = 0.0\n            deficit = 0.0\n")
-    assert patched != src
-    with tempfile.TemporaryDirectory() as tmp:
-        path = pathlib.Path(tmp) / "snow17_reset.py"
-        path.write_text(patched)
-        spec = importlib.util.spec_from_file_location("snow17_reset", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-    dates, p, t = SCENARIOS["alternating"]
-    for lat in (40.0, 60.0):
-        swe_ref, out_ref = mod.snow17(dates, p, t, lat=lat, elevation=2500.0, dt=DT, **PARAMS)
-        swe, out = run_diff(dates, p, t, lat=lat, elevation=2500.0)
-        np.testing.assert_allclose(swe, swe_ref, atol=ATOL, rtol=0)
-        np.testing.assert_allclose(out, out_ref, atol=ATOL, rtol=0)
-
-
-def test_standalone_keeps_stale_liquid_water():
-    """Documented divergence: after melt-out the standalone keeps w_q, releases it as
-    outflow again on every snow-free day, and adds it back to SWE on the next snowfall.
-    The differentiable model empties the store (mass conserving)."""
+def test_standalone_clears_liquid_water_at_meltout():
+    """After melt-out the standalone no longer releases phantom outflow or re-adds stale
+    liquid water to the next snowfall (mass conserving, identical to the differentiable model)."""
     n_acc, n_warm, n_dry = 40, 50, 10
     t = np.r_[np.full(n_acc, -8.0), np.full(n_warm, 8.0), np.full(n_dry, 12.0), [-10.0]]
     p = np.r_[np.full(n_acc, 8.0), np.zeros(n_warm + n_dry), [10.0]]
     dates = dates_from((2002, 2, 1), len(p))
     swe_ref, out_ref = run_standalone(dates, p, t, plwhc=0.2)
-    swe, out = run_diff(dates, p, t, plwhc=0.2)
+    swe, out = run_diff(dates, p, t, plwhc=0.2, model=MODEL)
     dry = slice(n_acc + n_warm, n_acc + n_warm + n_dry)
-    assert np.all(swe_ref[dry] == 0) and np.all(swe[dry] == 0)
-    assert np.all(out_ref[dry] > 0)          # standalone: water from nowhere
-    assert np.all(out[dry] == 0)             # differentiable: nothing left to drain
-    new_snow = 10.0 * 1.1
-    assert swe[-1] == pytest.approx(new_snow)
-    assert swe_ref[-1] > new_snow + 1.0      # phantom liquid water reappears
+    assert np.all(swe_ref[dry] == 0) and np.all(out_ref[dry] == 0)
+    assert swe_ref[-1] == pytest.approx(10.0 * 1.1)
+    np.testing.assert_allclose(swe_ref, swe, atol=ATOL, rtol=0)
+    # water balance: precipitation (x scf) = outflow + final SWE
+    assert (p * 1.1)[:n_acc].sum() + 11.0 == pytest.approx(out_ref.sum() + swe_ref[-1], abs=1e-6)
+
+
+def test_standalone_uses_anderson_ripeness_test():
+    """Rain falling on a pack that already holds liquid water must count w_q (Anderson form):
+    the standalone must differ from the old `qw > ...` form on this case and match the diff model
+    with ripe_condition='anderson' but not with 'standalone'."""
+    t = np.r_[np.full(15, -3.0), np.full(10, 4.0)]
+    p = np.r_[np.full(15, 12.0), np.full(10, 1.0)]
+    dates = dates_from((2002, 1, 1), len(p))
+    swe_ref, _ = run_standalone(dates, p, t, plwhc=0.3, mfmax=2.0, mfmin=0.5)
+    swe_a, _ = run_diff(dates, p, t, plwhc=0.3, mfmax=2.0, mfmin=0.5, model=MODEL)
+    swe_o, _ = run_diff(dates, p, t, plwhc=0.3, mfmax=2.0, mfmin=0.5,
+                        model=SNOW17Diff(ripe_condition="standalone", rain_snow="linear"))
+    np.testing.assert_allclose(swe_ref, swe_a, atol=ATOL, rtol=0)
+    assert np.abs(swe_ref - swe_o).max() > 1e-6
+
+
+def _load_standalone_module(rel, name):
+    import importlib.util
+    import os
+    from conftest import REPO
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(REPO, "models", "standalone_snow_model", rel))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_calibration_parameter_order_matches_declaration():
+    """spotpy passes parameters in SpotSetup declaration order; simulation() must unpack by name."""
+    cal = _load_standalone_module("calibration.py", "standalone_calibration")
+    dates, p, t = SCENARIOS["alternating"]
+    setup = cal.SpotSetup((np.array(dates), p, t, np.zeros(len(p))), 40.0, 2500.0)
+    assert setup.param_names() == ["scf", "mfmax", "mfmin", "uadj", "tipm", "plwhc", "pxtemp1", "pxtemp2"]
+    x = [1.1, 1.2, 0.3, 0.1, 0.2, 0.05, -1.0, 2.0]  # declared order
+    swe = setup.run(x, "cal")
+    swe_ref, _ = run_standalone(setup.cal_date, setup.cal_pr, setup.cal_tair, lat=40.0, elevation=2500.0)
+    np.testing.assert_allclose(swe, swe_ref, atol=1e-12, rtol=0)
+    # bounds declared for each name
+    arr = cal.get_parameters_array(setup)
+    bounds = {str(n): (lo, hi) for n, lo, hi in zip(arr["name"], arr["minbound"], arr["maxbound"])}
+    # (spotpy shrinks the bounds by 1e-5 internally)
+    assert bounds["uadj"] == pytest.approx((0.05, 0.20), abs=1e-3)
+    assert bounds["mfmax"] == pytest.approx((0.6, 2.5), abs=1e-3)
+    assert bounds["mfmin"] == pytest.approx((0.05, 0.59), abs=1e-3)
+    # 80/20 chronological split
+    assert len(setup.cal_date) == int(0.8 * len(p)) and len(setup.test_date) == len(p) - len(setup.cal_date)
+
+
+def test_nse_uses_observed_mean():
+    nse = _load_standalone_module("src/utils.py", "standalone_utils").nse
+    obs = np.array([1.0, 2.0, 3.0, 4.0])
+    assert nse(obs, obs + 10.0) == pytest.approx(1 - 400.0 / 5.0)
+    assert nse(obs, np.full(4, obs.mean())) == pytest.approx(0.0)
 
 
 def test_batched_per_sample_lat_elev_equals_individual_runs():
