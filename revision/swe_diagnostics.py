@@ -21,7 +21,7 @@ Definitions (per site and water year, WY = Oct 1 - Sep 30, labelled by the end y
   (c in 1, 5, 10, 15 mm). If SWE never falls below c within the WY the melt-out is
   censored and the diagnostic is NaN for that year (counted in ``*_censored``).
 * melt-out duration error   = (t_out_pred - t_peak_pred) - (t_out_obs - t_peak_obs) [days]
-Water years are used only if they have >= ``min_days`` daily values (default 200) and an
+Water years are used only if they have >= ``min_days`` daily values (default 300), cover Nov 1-Jul 31, and an
 observed peak >= ``min_peak_obs`` mm (default 10 mm; ephemeral/no-snow years have no
 defined peak or melt-out). KGE/NSE/RMSE/bias are computed per site over the full daily
 test series, not per water year (as in the manuscript).
@@ -126,16 +126,27 @@ def year_diagnostics(dates: np.ndarray, obs: np.ndarray, pred: np.ndarray,
     return rec
 
 
-def site_year_table(daily: pd.DataFrame, obs_col="obs", pred_col="pred", min_days: int = 200,
-                    min_peak_obs: float = 10.0, thresholds=THRESHOLDS) -> pd.DataFrame:
-    """Per site-water-year diagnostics from a de-duplicated daily table."""
+def site_year_table(daily: pd.DataFrame, obs_col="obs", pred_col="pred", min_days: int = 300,
+                    min_peak_obs: float = 10.0, thresholds=THRESHOLDS,
+                    cover_start: str = "11-01", cover_end: str = "07-31") -> pd.DataFrame:
+    """Per site-water-year diagnostics from a de-duplicated daily table.
+
+    A water year is used only if it has >= ``min_days`` evaluated days AND its evaluated
+    dates span at least ``cover_start`` (Nov 1, in the calendar year before the water
+    year) to ``cover_end`` (Jul 31). Partial years at the start or end of an evaluation
+    period (e.g. a test period starting in March) would otherwise yield a spurious
+    "peak" on their first day."""
     d = daily[["site_id", "date", obs_col, pred_col]].dropna().copy()
+    d["date"] = pd.to_datetime(d["date"])
     d["wy"] = water_year(d["date"])
     rows = []
     for (s, wy), g in d.groupby(["site_id", "wy"], sort=True):
         if len(g) < min_days:
             continue
         g = g.sort_values("date")
+        if (g["date"].iloc[0] > pd.Timestamp(f"{int(wy) - 1}-{cover_start}")
+                or g["date"].iloc[-1] < pd.Timestamp(f"{int(wy)}-{cover_end}")):
+            continue
         o = g[obs_col].to_numpy(float)
         p = g[pred_col].to_numpy(float)
         if np.nanmax(o) < min_peak_obs:

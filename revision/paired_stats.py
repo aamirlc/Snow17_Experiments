@@ -232,7 +232,7 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--prefix", default="paired")
     ap.add_argument("--thresholds", type=float, nargs="+", default=list(sd.THRESHOLDS))
-    ap.add_argument("--min-days", type=int, default=200)
+    ap.add_argument("--min-days", type=int, default=300)
     ap.add_argument("--min-peak-obs", type=float, default=10.0)
     ap.add_argument("--n-boot", type=int, default=10000)
     ap.add_argument("--bootstrap", choices=["site", "hierarchical"], default="site")

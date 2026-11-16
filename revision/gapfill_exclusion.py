@@ -70,7 +70,7 @@ def main():
     ap.add_argument("--mask", required=True)
     ap.add_argument("--flag-col", default="swe_gapfilled")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--min-days", type=int, default=200)
+    ap.add_argument("--min-days", type=int, default=300)
     ap.add_argument("--min-peak-obs", type=float, default=10.0)
     ap.add_argument("--diag-window", type=int, default=7,
                     help="days around observed peak / melt-out within which a gap-filled day "

@@ -424,7 +424,8 @@ class RunConfig:
     collapse: str = "mean"              # mean | last   (static_seq only)
     forcings: str = "all"               # all | p_tmean
     use_statics: bool = True
-    baseline_arch: str = "mirror"       # mirror | regional
+    baseline_arch: str = "regional"     # regional (published Exp 2 RegionalLSTM) | mirror
+    baseline_statics: str = "raw"       # raw lat/elev into the RegionalLSTM head (as published) | zscore
     legacy_relu: bool = False
     hidden_size: int = 64
     seq_length: int = 365
@@ -433,7 +434,7 @@ class RunConfig:
     batch_size: int = 256
     lr: float = 1e-3
     weight_decay: float = 0.0
-    epochs: int = 15
+    epochs: int = 30
     patience: int = 5
     min_delta: float = 1e-6
     clip_grad: float = 1.0
@@ -510,7 +511,11 @@ def baseline_step(model, snow, batch, cfg: RunConfig, return_extra: bool = False
     dev = cfg.device
     x = x[..., FORCING_SETS[cfg.forcings]].to(dev)
     y = y.to(dev)
-    s = _norm_statics(statics.to(dev), cfg)
+    statics = statics.to(dev)
+    if cfg.baseline_arch == "regional" and cfg.baseline_statics == "raw":
+        s = statics.to(x.dtype)                             # as in baseline_temporal_regional.py
+    else:
+        s = _norm_statics(statics, cfg)
     out = _call_net(model, x, s, cfg)
     if out.dim() == 3:                                      # mirror: (B, T, 1)
         out = out[:, -cfg.pred_length:, 0]
@@ -713,8 +718,11 @@ def check_fused_backend(model, batch, cfg: RunConfig, pred_tol_mm: float = 1e-6,
     model.zero_grad(set_to_none=True)
     model.train(was_training)
     (pf, gf, lf), (pr, gr, lr_) = out["fused"], out["torch"]
+    # ratio in python floats: the weights' gradients are float32, where a 1e-300 floor underflows
+    # to 0 and an all-zero gradient (e.g. a snow-free batch) would give 0/0 = NaN
+    gdiff, gscale = float((gf - gr).abs().max()), float(gr.abs().max())
     res = {"pred_max_abs_diff_mm": float((pf - pr).abs().max()),
-           "grad_max_rel_diff": float((gf - gr).abs().max() / gr.abs().max().clamp_min(1e-300)),
+           "grad_max_rel_diff": gdiff / gscale if gscale > 0 else (0.0 if gdiff == 0 else float("inf")),
            "loss_fused": lf, "loss_torch": lr_, "batch_size": int(pf.shape[0])}
     if not (res["pred_max_abs_diff_mm"] <= pred_tol_mm and res["grad_max_rel_diff"] <= grad_rel_tol):
         raise RuntimeError(f"fused SNOW-17 disagrees with the reference: {res}")
@@ -747,6 +755,8 @@ def fit_and_evaluate(train_ds, val_ds, test_ds, sites_train, sites_val, sites_te
         backend_check = check_fused_backend(model, next(iter(make_loader(val_ds, cfg, shuffle=False))), cfg)
         print(f"[{run_name}] fused-vs-reference check passed: {backend_check}")
     hist, best, best_ep, bad = [], float("inf"), -1, 0
+    if os.path.exists(prefix + "_best.pth"):                # never reload a previous attempt's weights
+        os.remove(prefix + "_best.pth")
     t0 = time.time()
     for ep in range(cfg.epochs):
         tr = train_epoch(model, snow, train_loader, opt, cfg)
@@ -758,6 +768,9 @@ def fit_and_evaluate(train_ds, val_ds, test_ds, sites_train, sites_val, sites_te
                 vl += float(loss.item())
                 nb += 1
         vl /= max(nb, 1)
+        if not (np.isfinite(tr) and np.isfinite(vl)):
+            pd.DataFrame(hist).to_csv(prefix + "_history.csv", index=False)
+            raise FloatingPointError(f"[{run_name}] non-finite loss at epoch {ep + 1}: train={tr} val={vl}")
         hist.append({"epoch": ep + 1, "train_loss": tr, "val_loss": vl, "elapsed_s": time.time() - t0})
         flag = ""
         if vl < best - cfg.min_delta:
@@ -827,18 +840,25 @@ def add_common_args(ap):
     ap.add_argument("--collapse", choices=["mean", "last"], default="mean")
     ap.add_argument("--forcings", choices=list(FORCING_SETS), default="all")
     ap.add_argument("--no-statics", action="store_true", help="do NOT feed lat/elev to the LSTM")
-    ap.add_argument("--baseline-arch", choices=["mirror", "regional"], default="mirror")
+    ap.add_argument("--baseline-arch", choices=["mirror", "regional"], default="regional",
+                    help="regional = the published Exp 2 RegionalLSTM (final ReLU removed, as in "
+                         "the runs behind the published numbers); mirror = ParameterLSTM(out=1)")
+    ap.add_argument("--baseline-statics", choices=["raw", "zscore"], default="raw",
+                    help="lat/elev fed to the RegionalLSTM head: raw (as published) or z-scored")
     ap.add_argument("--legacy-relu", action="store_true")
     ap.add_argument("--hidden-size", type=int, default=64)
     ap.add_argument("--seq-length", type=int, default=365)
-    ap.add_argument("--stride", type=int, default=5)
+    ap.add_argument("--stride", type=int, default=None,
+                    help="window stride (default: per model, as originally run: hybrid 5, baseline 2)")
     ap.add_argument("--pred-length", type=int, default=15)
     ap.add_argument("--batch-size", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--weight-decay", type=float, default=0.0)
-    ap.add_argument("--epochs", type=int, default=15)
+    ap.add_argument("--weight-decay", type=float, default=None,
+                    help="Adam weight decay (default: per model, as originally run: hybrid 0, baseline 1e-4)")
+    ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--patience", type=int, default=5)
-    ap.add_argument("--clip-grad", type=float, default=1.0)
+    ap.add_argument("--clip-grad", type=float, default=None,
+                    help="gradient-norm clip (default: per model, as originally run: hybrid 1.0, baseline none)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--non-deterministic", action="store_true")
     ap.add_argument("--device", default="cuda:0")
@@ -858,14 +878,27 @@ def add_common_args(ap):
     return ap
 
 
+MODEL_RECIPES = {
+    "hybrid": {"stride": 5, "weight_decay": 0.0, "clip_grad": 1.0},
+    "baseline": {"stride": 2, "weight_decay": 1e-4, "clip_grad": 0.0},
+}
+
+
 def cfg_from_args(args) -> RunConfig:
     if getattr(args, "torch_threads", 0) > 0:
         import torch
 
         torch.set_num_threads(args.torch_threads)
+    # Model-specific defaults = the recipes the published models were trained with
+    # (hybrid: run_temporal_experiments.py; baseline: baseline_temporal_regional.py).
+    recipe = MODEL_RECIPES[args.model]
+    for k, v in recipe.items():
+        if getattr(args, k) is None:
+            setattr(args, k, v)
     return RunConfig(
         model_kind=args.model, param_mode=args.param_mode, collapse=args.collapse,
         forcings=args.forcings, use_statics=not args.no_statics, baseline_arch=args.baseline_arch,
+        baseline_statics=args.baseline_statics,
         legacy_relu=args.legacy_relu, hidden_size=args.hidden_size, seq_length=args.seq_length,
         stride=args.stride, pred_length=args.pred_length, batch_size=args.batch_size, lr=args.lr,
         weight_decay=args.weight_decay, epochs=args.epochs, patience=args.patience,
