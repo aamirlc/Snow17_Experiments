@@ -12,6 +12,10 @@ from hybrid_train_eval_temporal import TemporalRegionalDataset, train_regional_m
 
 device = "cuda:7"
 
+# Feed normalized latitude/elevation to the LSTM (ParameterLSTM static_size=2).
+# SNOW-17 always receives each sample's own raw latitude/elevation.
+USE_STATICS = True
+
 # Parameter limits
 param_limits = {
     'scf': (0.7, 1.6),
@@ -60,12 +64,8 @@ valid_basins = valid_basins[3:]
 np.random.seed(442)
 np.random.shuffle(valid_basins)
 
-# Initialize snow model 
-snow_component = SNOW17Diff().forward
-snow_17 = torch.vmap(
-    snow_component,
-    in_dims=(0, 0, 0, None, None, None, 0, 0, None, 0, 0, 0, None, 0, 0, 0)
-)
+# Initialize snow model (natively batched over samples; lat/elev are per-sample tensors)
+snow_17 = SNOW17Diff()
 
 RUN_NUMBER = 5  # this is just for seed calculation and experiment naming
 SEED = 42 + (RUN_NUMBER - 1) * 100
@@ -99,7 +99,8 @@ result = train_regional_model(
     device=f"cuda:{GPU_ID}",
     seed=SEED,
     train_fn=train,
-    eval_fn=evaluate
+    eval_fn=evaluate,
+    use_statics=USE_STATICS
 )
 
 print(f"\n{'*'*80}")

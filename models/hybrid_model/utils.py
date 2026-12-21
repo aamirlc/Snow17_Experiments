@@ -14,26 +14,56 @@ limits = {
     'pxtemp2': (0, 2),
 }
 
-def get_julian_day(timestamps_ns):
+def get_julian_day(timestamps):
     """
-    Returns julian day from nanosecond timestamps with the shape (batch, seq).
+    Returns the day of year (1..366) with shape (batch, seq) as int32.
+
+    Accepts either
+      * nanosecond timestamps stored as floats (SnotelDataset: ``df.index.values``
+        cast to float32), or
+      * day-of-year values (TemporalSnotelDataset / TemporalRegionalDataset store
+        ``dayofyear`` directly), which are returned unchanged.
+
+    Previously day-of-year input was interpreted as nanoseconds since 1970-01-01,
+    so every day mapped to day 1 (Jan 1) for the temporal experiments.
+    Timestamps are rounded to the nearest day because float32 storage of ns
+    timestamps has ~2 min resolution and can fall just before midnight.
     """
+    t = torch.as_tensor(timestamps)
+    if t.dim() == 3:
+        t = t.squeeze(-1)
+    vals = t.detach().cpu().double().numpy()
 
-    # Convert nanoseconds to seconds
-    timestamps_sec = timestamps_ns.squeeze(-1) / 1e9  # Shape: (batch, seq)
+    if vals.size == 0 or np.nanmax(vals) <= 366.5:
+        return torch.from_numpy(np.rint(vals).astype(np.int32))
 
-    # reference epoch
-    epoch = datetime(1970, 1, 1)
+    days = np.rint(vals / 86400e9).astype(np.int64).astype('datetime64[D]')
+    year_start = days.astype('datetime64[Y]').astype('datetime64[D]')
+    doy = (days - year_start).astype(np.int64) + 1
+    return torch.from_numpy(doy.astype(np.int32))
 
-    # Vectorized Julian day computation
-    julian_days = torch.empty_like(timestamps_sec, dtype=torch.int32)
-    for i in range(timestamps_sec.shape[0]):  
-        for j in range(timestamps_sec.shape[1]):  
-            timestamp = timestamps_sec[i, j].item()
-            date = epoch + timedelta(seconds=timestamp)
-            julian_days[i, j] = date.timetuple().tm_yday
 
-    return julian_days
+def compute_static_stats(statics):
+    """
+    Mean / std of the static attributes (latitude, elevation) over the unique
+    sites of a (training) dataset. ``statics`` is the dataset's ``(n_samples, 2)``
+    statics tensor/array (one row per sample, repeated per site). A zero std
+    (e.g. a single-site dataset) is replaced by 1.
+    """
+    arr = np.asarray(torch.as_tensor(statics).detach().cpu().double().numpy())
+    unique_sites = np.unique(arr, axis=0)
+    mean = unique_sites.mean(axis=0)
+    std = unique_sites.std(axis=0)
+    std[std == 0] = 1.0
+    return {'mean': torch.tensor(mean, dtype=torch.float32),
+            'std': torch.tensor(std, dtype=torch.float32)}
+
+
+def normalize_statics(statics, static_stats):
+    """(statics - mean) / std with the training-set stats from compute_static_stats."""
+    mean = static_stats['mean'].to(statics.device)
+    std = static_stats['std'].to(statics.device)
+    return (statics.float() - mean) / std
 
 
 def param_scaler(x, limits):

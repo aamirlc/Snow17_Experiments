@@ -1,230 +1,311 @@
+import math
+
 import torch
 
 
 class SNOW17Diff(torch.nn.Module):
-    """A differentiable version of the SNOW-17 model.
-    Adapted from Joe Hamman's implementation of the SNOW-17 model."""
+    """A differentiable, batched version of the SNOW-17 model.
 
-    def __init__(self):
+    Adapted from Joe Hamman's implementation of SNOW-17 (the same code base as
+    ``models/standalone_snow_model/src/snow17.py``). The accumulation / ablation
+    logic follows the standalone implementation step by step; the intentional
+    differences are:
+
+    * rain/snow partition: by default a smooth sigmoid between ``pxtemp1`` and
+      ``pxtemp2`` (differentiable) instead of the piecewise-linear ramp
+      (``rain_snow="linear"`` reproduces the standalone ramp exactly);
+    * ripeness test: by default ``(qw + w_q) > deficit * (1 + plwhc) + w_qx``
+      as in Anderson (2006) / Hamman's original code. The standalone code in
+      this repo was modified to test ``qw > ...`` only;
+      ``ripe_condition="standalone"`` reproduces that variant;
+    * when the ice portion of the pack is gone (``w_i <= 0``) the liquid water
+      and heat deficit states are reset to zero. The standalone code keeps the
+      stale ``w_q`` (it has already been released as outflow), which re-appears
+      in SWE when snow accumulates again.
+
+    NMF and MBASE are ordinary inputs; the training scripts pass the fixed
+    values nmf=0.15, mbase=0.0 (the same values the calibration uses).
+
+    Shapes
+    ------
+    ``time`` (day of year), ``prec`` and ``tair`` have shape ``(..., seq)``,
+    e.g. ``(batch, seq)`` or ``(seq,)``. Every SNOW-17 parameter may be a Python
+    float or a tensor broadcastable to ``prec.shape`` (e.g. ``(batch, seq)``
+    for time-varying LSTM-predicted parameters). ``lat`` and ``elevation`` may
+    be a float or a ``(batch,)`` tensor (one value per sample).
+
+    Backends
+    --------
+    ``backend="torch"`` (default) is the reference implementation: a Python loop
+    over time steps built from PyTorch operations, differentiated by autograd.
+    ``backend="fused"`` (alias ``"cuda"``) runs the same recurrence in one
+    compiled call per batch (CUDA kernel with one thread per sample, or OpenMP on
+    the CPU) with a hand-written reverse-mode gradient (``snow17_fused/``). It
+    implements the same equations and sub-gradient conventions and is tested
+    against the reference (``tests/test_snow17_fused.py``), but it is opt-in:
+    it needs a compiler on first use (``nvcc`` / ``g++``), supports first-order
+    gradients only, and agrees with the reference to rounding error rather than
+    bit for bit.
+
+    ``dtype`` is the precision of the SNOW-17 computation (default float64, as in
+    all published runs).
+    """
+
+    RIPE_CONDITIONS = ("anderson", "standalone")
+    RAIN_SNOW = ("sigmoid", "linear")
+    BACKENDS = ("torch", "fused", "cuda")
+
+    def __init__(self, ripe_condition="anderson", rain_snow="sigmoid", backend="torch",
+                 dtype=torch.float64):
         super(SNOW17Diff, self).__init__()
+        if ripe_condition not in self.RIPE_CONDITIONS:
+            raise ValueError(f"ripe_condition must be one of {self.RIPE_CONDITIONS}")
+        if rain_snow not in self.RAIN_SNOW:
+            raise ValueError(f"rain_snow must be one of {self.RAIN_SNOW}")
+        if backend not in self.BACKENDS:
+            raise ValueError(f"backend must be one of {self.BACKENDS}")
+        if dtype not in (torch.float64, torch.float32):
+            raise ValueError("dtype must be torch.float64 or torch.float32")
+        self.ripe_condition = ripe_condition
+        self.rain_snow = rain_snow
+        self.backend = "fused" if backend == "cuda" else backend
+        self.dtype = dtype
 
     def forward(self, time, prec, tair, lat, elevation, dt, scf,
-       uadj, mbase, mfmax, mfmin, tipm, nmf,
-       plwhc, pxtemp1, pxtemp2):
-        """Forward pass of the SNOW-17 model.""" 
+                uadj, mbase, mfmax, mfmin, tipm, nmf,
+                plwhc, pxtemp1, pxtemp2, return_outflow=False, return_states=False):
+        """Run SNOW-17 over the last (time) dimension.
 
-        device = torch.device('cuda:7' if torch.cuda.is_available() else 'cpu')
+        Returns SWE (mm) with shape ``prec.shape`` (``self.dtype``, float64 by
+        default); if ``return_outflow`` is True returns ``(swe, outflow)``. With
+        ``return_states`` a dict of the model states after every step
+        (``ati``, ``w_q``, ``w_i``, ``deficit``; each of shape ``prec.shape``) is
+        appended to the returned tuple.
+        """
+        dtype = self.dtype
+        prec = torch.as_tensor(prec)
+        device = prec.device
+        prec = prec.to(dtype)
+        tair = torch.as_tensor(tair, device=device).to(dtype)
+        time = torch.as_tensor(time, device=device).to(dtype)
+        assert prec.shape == tair.shape, "prec and tair must have the same shape"
+        assert time.shape[-1] == prec.shape[-1], "time must have the same length as prec"
+        time = torch.broadcast_to(time, prec.shape)
 
-        assert prec.shape == tair.shape   
-        # Initialization
-        # Antecedent temperature index. deg C
-        ati = torch.tensor(0.0, dtype=torch.float64, requires_grad=True).to(device)
-        # Liquid water capacity, mm
-        w_qx = torch.tensor(0.0, dtype=torch.float64, requires_grad=True).to(device)
+        shape = prec.shape
+        batch_shape = shape[:-1]
+        nsteps = shape[-1]
+
+        def per_step(p):
+            return torch.broadcast_to(torch.as_tensor(p, device=device).to(dtype), shape)
+
+        def per_sample(p):
+            # float / 0-d -> scalar; (batch,) -> one value per sample
+            p = torch.as_tensor(p, device=device).to(dtype)
+            if p.dim() > 0 and p.shape != batch_shape:
+                raise ValueError(
+                    f"lat/elevation must be a float or have shape {tuple(batch_shape)}, got {tuple(p.shape)}")
+            return p
+
+        scf, uadj, mbase = per_step(scf), per_step(uadj), per_step(mbase)
+        mfmax, mfmin, tipm = per_step(mfmax), per_step(mfmin), per_step(tipm)
+        nmf, plwhc = per_step(nmf), per_step(plwhc)
+        pxtemp1, pxtemp2 = per_step(pxtemp1), per_step(pxtemp2)
+        lat, elevation = per_sample(lat), per_sample(elevation)
+
+        if self.backend == "fused":
+            from .snow17_fused import (FLAG_RAIN_SNOW_LINEAR, FLAG_RIPE_STANDALONE, STATE_NAMES,
+                                       snow17_fused)
+            n = 1
+            for k in batch_shape:
+                n *= k
+            x = torch.stack([time, prec, tair, scf, uadj, mbase, mfmax, mfmin, tipm, nmf,
+                             plwhc, pxtemp1, pxtemp2], dim=-1).reshape(n, nsteps, 13)
+            flags = ((FLAG_RIPE_STANDALONE if self.ripe_condition == "standalone" else 0) |
+                     (FLAG_RAIN_SNOW_LINEAR if self.rain_snow == "linear" else 0))
+            # same expression as the reference loop below (autograd handles d p_atm / d elevation)
+            p_atm = 33.86 * (29.9 - (0.335 * elevation / 100) +
+                             (0.00022 * ((elevation / 100) ** 2.4)))
+            swe, outflow, st = snow17_fused(
+                x, torch.broadcast_to(lat, batch_shape).reshape(n),
+                torch.broadcast_to(p_atm, batch_shape).reshape(n), dt, flags)
+            out = [swe.reshape(shape)]
+            if return_outflow:
+                out.append(outflow.reshape(shape))
+            if return_states:
+                out.append({name: st[..., j].reshape(shape) for j, name in enumerate(STATE_NAMES)})
+            return out[0] if len(out) == 1 else tuple(out)
+
+        zeros = torch.zeros(batch_shape, dtype=dtype, device=device)
+        # Antecedent temperature index, deg C
+        ati = zeros
         # Liquid water held by the snowpack, mm
-        w_q = torch.tensor(0.0, dtype=torch.float64, requires_grad=True).to(device)
-        # acccumulated water of the ice portion of the snowpack, mm
-        w_i = torch.tensor(0.0, dtype=torch.float64, requires_grad=True).to(device) 
-        # Head deficit, also known as NEGHS, Negative Heat Storage, mm
-        deficit = torch.tensor(0.0, dtype=torch.float64, requires_grad=True).to(device)
-        # number of time steps
-        nsteps = len(time)
-        model_swe = torch.zeros(nsteps, dtype=torch.float64).to(device)
+        w_q = zeros
+        # Accumulated water equivalent of the ice portion of the snowpack, mm
+        w_i = zeros
+        # Heat deficit (NEGHS, negative heat storage), mm
+        deficit = zeros
 
         # Constants
         stefan = 6.12 * (10 ** -10)
+        # atmospheric pressure (mb), elevation in m (formula uses hundreds of m)
         p_atm = 33.86 * (29.9 - (0.335 * elevation / 100) +
-                     (0.00022 * ((elevation / 100) ** 2.4)))
-        
+                         (0.00022 * ((elevation / 100) ** 2.4)))
+        tipm_dt = 1.0 - (1.0 - tipm) ** (dt / 6.0)
+
+        swe_steps, outflow_steps = [], []
+        state_steps = {"ati": [], "w_q": [], "w_i": [], "deficit": []} if return_states else None
+
         for i in range(nsteps):
+            mfmax_i = mfmax[..., i]
+            plwhc_i = plwhc[..., i]
+            t_air_mean = tair[..., i]
+            precip = prec[..., i]
 
-            # since the params have a shape of (batch, sequence, 1) we need to assign values for each day
-            
-            scfx = scf[i]
-            uadjx = uadj[i]
-            mfmaxx = mfmax[i]
-            mfminx = mfmin[i]
-            tipmx = tipm[i]
-            nmfx = nmf
-            plwhcx = plwhc[i]
-            pxtemp1x = pxtemp1[i]
-            pxtemp2x = pxtemp2[i]
-            #print(uadj.shape, mfmax.shape)
+            mf = self.melt_function(time[..., i], dt, lat, mfmax_i, mfmin[..., i], dtype=dtype)
 
-            tipm_dt = 1.0 - (1.0 - tipmx) ** (dt / 6.0) # take this out of the loop once the testings are done
-            
-            mf = self.melt_function(time[i], dt, lat, mfmaxx, mfminx)
-            t_air_mean = tair[i].to(device) #
-            precip = prec[i].to(device) #
-            slope = 10.0 / ((pxtemp2x - pxtemp1x) + 10e-3)
-            average = 0.5 * (pxtemp1x + pxtemp2x)
-            sigmoid_input = -slope * (t_air_mean - average)
-
-            fracsnow = torch.sigmoid(sigmoid_input)
+            # Rain / snow partition
+            fracsnow = self.snow_fraction(t_air_mean, pxtemp1[..., i], pxtemp2[..., i])
             fracrain = 1.0 - fracsnow
-            pn = precip * fracsnow * scfx
-            w_i = w_i + pn
-            excess = torch.tensor(0.0, dtype=torch.float64).to(device) #
-            rain = precip * fracrain
-            t_snow_new = torch.min(t_air_mean.clone().detach().float(), torch.tensor(0.0, dtype=torch.float64)).to(device) #
-            delta_hd_snow = - (t_snow_new * pn) / (80.0 / 0.5)
-            t_rain = torch.where(t_air_mean < 0.0, torch.tensor(0.0, dtype=torch.float64).to(device), t_air_mean)
-            ati = torch.where(pn > (1.5 * dt), t_snow_new, ati + tipm_dt * (t_air_mean - ati))
-            ati = torch.min(ati, torch.tensor(0.0, dtype=torch.float64)).to(device) #
 
-            delta_hd_t = nmfx * (dt / 6) * (mf / mfmaxx) * (ati - t_snow_new)
-            e_sat = 2.7489 * (10 ** 8) * torch.exp((-4278.63 / (t_air_mean + 242.792)))
+            # Snow accumulation
+            pn = precip * fracsnow * scf[..., i]
+            w_i = w_i + pn
+            rain = precip * fracrain
+
+            # Temperature and heat deficit from new snow
+            t_snow_new = torch.clamp(t_air_mean, max=0.0)
+            delta_hd_snow = - (t_snow_new * pn) / (80.0 / 0.5)
+            t_rain = torch.clamp(t_air_mean, min=0.0)
+
+            # Antecedent temperature index
+            ati = torch.where(pn > (1.5 * dt), t_snow_new,
+                              ati + tipm_dt[..., i] * (t_air_mean - ati))
+            ati = torch.clamp(ati, max=0.0)
+
+            # Heat exchange when no surface melt
+            delta_hd_t = nmf[..., i] * (dt / 6.0) * (mf / mfmax_i) * (ati - t_snow_new)
+
+            # Rain-on-snow melt
+            e_sat = 2.7489 * (10 ** 8) * torch.exp(-4278.63 / (t_air_mean + 242.792))
             m_ros1 = torch.clamp(stefan * dt * (((t_air_mean + 273) ** 4) - (273 ** 4)), min=0.0)
             m_ros2 = torch.clamp(0.0125 * rain * t_rain, min=0.0)
             m_ros3 = torch.clamp(
-                8.5 * uadjx * (dt / 6.0) * (((0.9 * e_sat) - 6.11) + (0.00057 * p_atm * t_air_mean)),
+                8.5 * uadj[..., i] * (dt / 6.0) *
+                (((0.9 * e_sat) - 6.11) + (0.00057 * p_atm * t_air_mean)),
                 min=0.0)
-            m_ros = (m_ros1 + m_ros2 + m_ros3) * (rain > 0.25 * dt)
+            is_ros = rain > (0.25 * dt)
+            m_ros = torch.where(is_ros, m_ros1 + m_ros2 + m_ros3, zeros)
 
-            m_nr = ((mf * (t_air_mean - mbase)) + (0.0125 * rain * t_rain)) * torch.where((rain <= (0.25 * dt)) & (t_air_mean > mbase), torch.tensor(1.0).to(device), torch.tensor(0.0).to(device))
+            # Non-rain melt
+            mbase_i = mbase[..., i]
+            m_nr = torch.where((~is_ros) & (t_air_mean > mbase_i),
+                               (mf * (t_air_mean - mbase_i)) + (0.0125 * rain * t_rain),
+                               zeros)
 
+            # Melt, limited by the ice available (standalone: if melt < w_i ... else ...)
+            melt = torch.clamp(m_ros + m_nr, min=0.0)
+            melts_out = melt >= w_i
+            w_i_after_melt = torch.where(melts_out, zeros, w_i - melt)
+            melt = torch.where(melts_out, w_i + w_q, melt)
+            w_i = w_i_after_melt
 
-            melt = m_ros + m_nr
-            melt = torch.clamp(melt, min=0.0)
-            melt = torch.where(melt > w_i, w_i + w_q, melt)
-            ### bug is in the three lines above this comment
-            # remove this afterwards -- works fine until this point but the mean square error is kinda dodgy # FIXME maybe??
-
-            # all the discrepancies after this point are due to the discrepancy in the melt variable (the exact reason is still under investigation)
-
-            w_i = (w_i - melt) * (melt < w_i)
+            # Liquid water available at the snow surface (mm)
             qw = melt + rain
-            w_qx = plwhcx * w_i
-            deficit = deficit + delta_hd_t + delta_hd_snow
-            deficit = torch.clamp(deficit, min=torch.tensor(0.0, dtype=torch.float64).to(device), max=0.33 * w_i).to(device) #
+            # Liquid water capacity (mm)
+            w_qx = plwhc_i * w_i
+            # Heat deficit, limited to [0, 0.33 * w_i]
+            deficit = deficit + delta_hd_snow + delta_hd_t
+            deficit = torch.minimum(torch.clamp(deficit, min=0.0), 0.33 * w_i)
 
-            # Calculate conditions
-            condition_ripe = (qw + w_q) > ((deficit * (1 + plwhcx)) + w_qx)
-            condition_not_yet_ripe = (qw >= deficit) & ((qw + w_q) <= ((deficit * (1 + plwhcx)) + w_qx))
-            condition_not_ripe = ~(condition_ripe | condition_not_yet_ripe)
+            # Ripeness of the snow cover
+            capacity = (deficit * (1 + plwhc_i)) + w_qx
+            water = qw + w_q if self.ripe_condition == "anderson" else qw
+            ripe = water > capacity
+            not_yet_ripe = (~ripe) & (qw >= deficit)
+            refreeze = ripe | not_yet_ripe  # heat deficit fully satisfied
 
-            # Compute values for the "ripe" condition
-            excess_ripe = qw + w_q - w_qx - (deficit * (1 + plwhcx))
-            w_q_ripe = w_qx
-            w_i_ripe = w_i + deficit
-            deficit_ripe = torch.tensor(0.0, dtype=torch.float64).to(device) #
+            # ripe:          e = qw + w_q - w_qx - deficit(1+plwhc); w_q = w_qx;
+            #                w_i += deficit; deficit = 0
+            # not yet ripe:  e = 0; w_q += qw - deficit; w_i += deficit; deficit = 0
+            # not ripe:      e = 0; w_q unchanged;  w_i += qw (refreezes); deficit -= qw
+            excess_new = torch.where(ripe, qw + w_q - w_qx - (deficit * (1 + plwhc_i)), zeros)
+            w_q_new = torch.where(ripe, w_qx, torch.where(not_yet_ripe, w_q + qw - deficit, w_q))
+            w_i_new = torch.where(refreeze, w_i + deficit, w_i + qw)
+            deficit_new = torch.where(refreeze, zeros, deficit - qw)
 
-            # Compute values for the "not yet ripe" condition
-            excess_not_yet_ripe = torch.tensor(0.0, dtype=torch.float64).to(device) #
-            w_q_not_yet_ripe = w_q + qw - deficit
-            w_i_not_yet_ripe = w_i + deficit
-            deficit_not_yet_ripe = torch.tensor(0.0, dtype=torch.float64).to(device) #
+            # No ice left: all liquid water leaves the pack; states reset
+            has_snow = w_i > 0.0
+            excess = torch.where(has_snow, excess_new, qw)
+            w_q = torch.where(has_snow, w_q_new, zeros)
+            w_i = torch.where(has_snow, w_i_new, zeros)
+            deficit = torch.where(has_snow, deficit_new, zeros)
+            swe = torch.where(has_snow, w_i + w_q, zeros)
 
-            # Compute values for the "not ripe" condition
-            excess_not_ripe = torch.tensor(0.0, dtype=torch.float64).to(device) #
-            w_q_not_ripe = w_q + qw
-            w_i_not_ripe = w_i + qw
-            deficit_not_ripe = deficit - qw
+            # Reset ATI if the heat deficit is zero
+            ati = torch.where(deficit == 0, zeros, ati)
 
-            # Handle ripeness updates
-            excess = torch.where(
-                condition_ripe,
-                excess_ripe,
-                torch.where(condition_not_yet_ripe, excess_not_yet_ripe, excess_not_ripe)
-            )
+            swe_steps.append(swe)
+            outflow_steps.append(excess)
+            if return_states:
+                state_steps["ati"].append(ati)
+                state_steps["w_q"].append(w_q)
+                state_steps["w_i"].append(w_i)
+                state_steps["deficit"].append(deficit)
 
-            w_q = torch.where(
-                condition_ripe,
-                w_q_ripe,
-                torch.where(condition_not_yet_ripe, w_q_not_yet_ripe, w_q_not_ripe)
-            )
+        out = [torch.stack(swe_steps, dim=-1)]
+        if return_outflow:
+            out.append(torch.stack(outflow_steps, dim=-1))
+        if return_states:
+            out.append({k: torch.stack(v, dim=-1) for k, v in state_steps.items()})
+        return out[0] if len(out) == 1 else tuple(out)
 
-            w_i = torch.where(
-                condition_ripe,
-                w_i_ripe,
-                torch.where(condition_not_yet_ripe, w_i_not_yet_ripe, w_i_not_ripe)
-            )
+    def snow_fraction(self, t_air, pxtemp1, pxtemp2):
+        """Fraction of precipitation falling as snow."""
+        if self.rain_snow == "linear":
+            # identical to the standalone ramp (1 at <= pxtemp1, 0 at >= pxtemp2)
+            return torch.clamp((pxtemp2 - t_air) / (pxtemp2 - pxtemp1), 0.0, 1.0)
+        slope = 10.0 / ((pxtemp2 - pxtemp1) + 10e-3)
+        average = 0.5 * (pxtemp1 + pxtemp2)
+        return torch.sigmoid(-slope * (t_air - average))
 
-            deficit = torch.where(
-                condition_ripe,
-                deficit_ripe,
-                torch.where(condition_not_yet_ripe, deficit_not_yet_ripe, deficit_not_ripe)
-            )
-
-            # Default updates if w_i <= 0
-            excess_if_negative = qw
-            swe_if_negative = torch.tensor(0.0, dtype=torch.float64).to(device) #
-
-            # Apply w_i > 0 check to update final variables
-            if_w_i_positive = w_i > 0.0
-            excess = torch.where(if_w_i_positive, excess, excess_if_negative)
-            swe = torch.where(if_w_i_positive, w_i + w_q, swe_if_negative)
-
-            # Reset ATI if deficit is zero
-            ati = torch.where(deficit == 0, ati * torch.tensor(0.0, dtype=torch.float64), ati).to(device) #
-
-            # Store outputs
-            model_swe = torch.cat((model_swe[:i], swe.unsqueeze(0), model_swe[i+1:]))
-
-        return model_swe
-    
-    def melt_function(self, t, dt, lat, mfmax, mfmin):
+    @staticmethod
+    def melt_function(t, dt, lat, mfmax, mfmin, dtype=torch.float64):
         """
-        Seasonal variation calcs - indexed for Non-Rain melt
+        Seasonal variation calcs - indexed for Non-Rain melt.
+
         Parameters
         ----------
-        t : datetime object
-            Datetime ojbect for current timestep.
+        t : tensor
+            Day of year for the current timestep, shape ``(...)``.
         dt : float
             Timestep in hours.
-        lat : float
-            Latitude of simulation point or grid cell.
-        mfmax : float
-            Maximum melt factor during non-rain periods (mm/deg C 6 hr) - in
-            western facing slope assumed to occur on June 21. Default value of 1.05
-            is from the American River Basin fromShamir & Georgakakos 2007.
-        mfmin : float
-            Minimum melt factor during non-rain periods (mm/deg C 6 hr) - in
-            western facing slope assumed to occur on December 21. Default value of
-            0.60 is from the American River Basin from Shamir & Georgakakos 2007.
+        lat : float or tensor
+            Latitude (deg N); scalar or one value per sample (broadcastable to t).
+        mfmax, mfmin : tensor
+            Maximum / minimum melt factor during non-rain periods (mm/deg C 6 hr).
+
         Returns
         ----------
-        meltf : float
-            Melt function for current timestep.
+        meltf : tensor
+            Melt factor for the current timestep.
         """
-        jday = t
+        jday = torch.as_tensor(t).to(dtype)
         n_mar21 = jday - 80
         days = 365
         # seasonal variation
-        sv = (0.5 * torch.sin((n_mar21 * 2 * torch.pi) / days)) + 0.5
+        sv = (0.5 * torch.sin((n_mar21 * 2 * math.pi) / days)) + 0.5
 
-        # av = torch.where(lat < torch.tensor(54), torch.tensor(1.0), torch.where(
-        #     (jday <= 77) | (jday >= 267), torch.tensor(0.0), torch.where(
-        #         (jday >= 117) & (jday <= 227), torch.tensor(1.0), torch.where(
-        #             (jday >= 78) & (jday <= 116), torch.tensor((jday - 78) / (116 - 78)), torch.where(
-        #                 (jday >= 228) & (jday <= 266), torch.tensor(1 - (jday - 228) / (266 - 228)), torch.tensor(0.0)
-        #             )
-        #         )
-        #     )
-        # ))
-        # Corrected torch.where() logic without unnecessary tensor wrapping
-        # Initialize av with zeros on the same device as jday
-        # Initialize av as a tensor with zero
-        
-        # Melt factor calculation
+        # Latitude parameter: av = 1 south of 54 N. North of 54 N:
+        #   0 from Sep 24 to Mar 18 (jday >= 267 or <= 77), 1 from Apr 27 to Aug 15
+        #   (117..227), linear 0->1 over 78..116 and 1->0 over 228..266.
+        ramp_up = torch.clamp((jday - 78) / (116 - 78), 0.0, 1.0)
+        ramp_down = 1.0 - torch.clamp((jday - 228) / (266 - 228), 0.0, 1.0)
+        av_north = torch.where(
+            (jday <= 77) | (jday >= 267), torch.zeros_like(jday),
+            torch.where((jday >= 117) & (jday <= 227), torch.ones_like(jday),
+                        torch.where(jday <= 116, ramp_up, ramp_down)))
+        lat = torch.as_tensor(lat, device=jday.device).to(dtype)
+        av = torch.where(lat < 54, torch.ones_like(av_north), av_north)
 
-        if lat < 54:
-            av = 1.0
-        else:
-            if jday <= 77 or jday >= 267:
-                av = 0.0 #from September 24 to March 18,
-            elif jday >= 117 and jday <= 227:
-                av = 1.0 #from April 27 to August 15
-            if jday >= 78 and jday <= 116:
-                #av varies linearly between 0.0 and 1.0 from 3/19-4/26
-                av = (jday - 78) / (116 - 78)
-                av = torch.clamp(av, 0, 1)
-            elif jday >= 228 and jday <= 266:
-                #av varies linearly between 1.0 and 0.0 from 8/16-9/23
-                av = (jday - 228) / (266 - 228)
-                av = 1 - torch.clamp(av, 0, 1)
-
-        meltf = (dt / 6) * ((sv * av * (mfmax - mfmin)) + mfmin)
-    
-
-        return meltf.to(t.device)
+        return (dt / 6) * ((sv * av * (mfmax - mfmin)) + mfmin)

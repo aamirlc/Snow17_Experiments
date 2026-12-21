@@ -20,6 +20,10 @@ from hybrid_train_eval_spatial import randomized_cluster_spatial_holdout, test_c
 
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
+# Feed normalized latitude/elevation to the LSTM (ParameterLSTM static_size=2).
+# SNOW-17 always receives each sample's own raw latitude/elevation.
+USE_STATICS = True
+
 # Param limits
 
 limits = {
@@ -133,11 +137,11 @@ ds_train = SnotelDataset(basins=train_basins,
 
 model = ParameterLSTM(input_size=ds_train.x.shape[-1], 
                       hidden_size=hidden_size, 
-                      output_size=8).to('cuda:0') # outputs 8 parameters
+                      output_size=8,
+                      static_size=2 if USE_STATICS else 0).to(device) # outputs 8 parameters
 
-snow_component = SNOW17Diff().forward
-snow_17 = torch.vmap(snow_component, 
-                     in_dims=(0, 0, 0, None, None, None, 0, 0, None, 0, 0, 0, None, 0, 0, 0)) # the snow model outputs the snow water equivalent
+# natively batched over samples; lat/elev are per-sample tensors
+snow_17 = SNOW17Diff() # the snow model outputs the snow water equivalent
 
 optimizer = Adam(model.parameters(), lr=learning_rate) 
 
@@ -163,7 +167,8 @@ optimizer = Adam(model.parameters(), lr=learning_rate)
 #    },
 #    experiment_name="hybrid_spatial_holdout",
 #    pred_length=15,
-#    STATION_METADATA=STATION_METADATA
+#    STATION_METADATA=STATION_METADATA,
+#    use_statics=USE_STATICS
 #)
 
 results = test_cluster_from_csv(
@@ -187,7 +192,8 @@ results = test_cluster_from_csv(
     pred_length=15,
     early_stopping_patience=5,
     min_delta=1e-6,
-    STATION_METADATA=STATION_METADATA
+    STATION_METADATA=STATION_METADATA,
+    use_statics=USE_STATICS
 )
 
 print(f"Test results for cluster {test_cluster_id}:")
