@@ -425,7 +425,7 @@ class RunConfig:
     forcings: str = "all"               # all | p_tmean
     use_statics: bool = True
     baseline_arch: str = "regional"     # regional (published Exp 2 RegionalLSTM) | mirror
-    baseline_statics: str = "raw"       # raw lat/elev into the RegionalLSTM head (as published) | zscore
+    baseline_statics: str = "zscore"    # zscore (training-site stats, as in the hybrid) | raw (original, unscaled)
     legacy_relu: bool = False
     hidden_size: int = 64
     seq_length: int = 365
@@ -843,8 +843,9 @@ def add_common_args(ap):
     ap.add_argument("--baseline-arch", choices=["mirror", "regional"], default="regional",
                     help="regional = the published Exp 2 RegionalLSTM (final ReLU removed, as in "
                          "the runs behind the published numbers); mirror = ParameterLSTM(out=1)")
-    ap.add_argument("--baseline-statics", choices=["raw", "zscore"], default="raw",
-                    help="lat/elev fed to the RegionalLSTM head: raw (as published) or z-scored")
+    ap.add_argument("--baseline-statics", choices=["raw", "zscore"], default="zscore",
+                    help="lat/elev fed to the RegionalLSTM head: z-scored with training-site stats "
+                         "(as in the hybrid; used for all revised results) or raw (original, unscaled)")
     ap.add_argument("--legacy-relu", action="store_true")
     ap.add_argument("--hidden-size", type=int, default=64)
     ap.add_argument("--seq-length", type=int, default=365)

@@ -47,7 +47,10 @@ def series_metrics(o, p) -> Dict[str, float]:
         return {"NSE": np.nan, "KGE": np.nan, "RMSE": np.nan, "bias": np.nan}
     so, sp = o.std(), p.std()
     nse = 1 - np.sum((o - p) ** 2) / np.sum((o - o.mean()) ** 2) if so > 0 else np.nan
-    r = np.corrcoef(o, p)[0, 1] if (so > 0 and sp > 0) else np.nan
+    # constant prediction (e.g. zero SWE throughout) at a site with varying observations: the
+    # correlation is undefined; set it to 0 so the site gets a finite, failing KGE (1 - sqrt(3)
+    # for a zero prediction) instead of being dropped. Constant observations stay undefined.
+    r = np.corrcoef(o, p)[0, 1] if (so > 0 and sp > 0) else (0.0 if so > 0 else np.nan)
     beta = p.mean() / o.mean() if o.mean() != 0 else np.nan
     alpha = sp / so if so > 0 else np.nan
     kge = 1 - np.sqrt((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2)

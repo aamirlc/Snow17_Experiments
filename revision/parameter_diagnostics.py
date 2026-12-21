@@ -103,7 +103,20 @@ def load_calibrated(csv_path, dir_path):
         rows = []
         for f in sorted(os.listdir(dir_path)):
             if f.endswith(".csv"):
-                v = np.atleast_1d(np.genfromtxt(os.path.join(dir_path, f), delimiter=","))
+                fp = os.path.join(dir_path, f)
+                with open(fp) as fh:
+                    first = fh.readline().strip().split(",")
+                try:
+                    float(first[0]); has_header = False
+                except ValueError:
+                    has_header = True
+                if has_header:  # opt_params/<site>.csv written with a header row (parameter names)
+                    t = pd.read_csv(fp)
+                    t.columns = [x.strip().lower() for x in t.columns]
+                    if all(k in t.columns for k in SPOTPY_ORDER):
+                        rows.append({"site_id": f[:-4], **{k: float(t[k].iloc[0]) for k in SPOTPY_ORDER}})
+                    continue
+                v = np.atleast_1d(np.genfromtxt(fp, delimiter=","))
                 if len(v) >= 8:
                     rows.append({"site_id": f[:-4], **dict(zip(SPOTPY_ORDER, v[:8]))})
         frames.append(pd.DataFrame(rows))
@@ -377,7 +390,7 @@ def fig_representative(df, reps, cal, out, wy_choice):
              ha="center", fontsize=8)
     fig.autofmt_xdate()
     fig.tight_layout(rect=(0, 0.02, 1, 1))
-    fig.savefig(os.path.join(out, "fig_representative_sites.png"), dpi=200)
+    fig.savefig(os.path.join(out, "fig_representative_sites.png"), dpi=300)
     plt.close(fig)
     return pd.concat(series) if series else pd.DataFrame()
 
@@ -405,7 +418,7 @@ def fig_mf_seasonal(mfm, out):
     axes[1].set_ylabel("MFMAX (mm C$^{-1}$ 6h$^{-1}$)")
     axes[1].legend(frameon=False, fontsize=7)
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "fig_mf_eff_seasonal.png"), dpi=200)
+    fig.savefig(os.path.join(out, "fig_mf_eff_seasonal.png"), dpi=300)
     plt.close(fig)
 
 
@@ -429,7 +442,7 @@ def fig_vs_cal(comp, st, out):
     for ax in list(axes.flat)[len(ps):]:
         ax.axis("off")
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "fig_param_vs_calibrated.png"), dpi=200)
+    fig.savefig(os.path.join(out, "fig_param_vs_calibrated.png"), dpi=300)
     plt.close(fig)
 
 
@@ -451,7 +464,7 @@ def fig_corr(pooled, med, out):
                     ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=5.5)
         ax.set_title("Spearman, " + t, fontsize=9)
     fig.colorbar(im, ax=axes, shrink=0.8)
-    fig.savefig(os.path.join(out, "fig_param_corr.png"), dpi=200, bbox_inches="tight")
+    fig.savefig(os.path.join(out, "fig_param_corr.png"), dpi=300, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -471,7 +484,7 @@ def fig_by_group(ss, out, group_col):
             for v in LIMITS[p]:
                 ax.axhline(v, color="k", ls=":", lw=0.7)
     fig.tight_layout()
-    fig.savefig(os.path.join(out, f"fig_param_by_{group_col}.png"), dpi=200)
+    fig.savefig(os.path.join(out, f"fig_param_by_{group_col}.png"), dpi=300)
     plt.close(fig)
 
 
@@ -487,7 +500,7 @@ def fig_bounds(bt, out):
     ax.set_ylabel("fraction within 1% of a bound")
     ax.legend(frameon=False)
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "fig_bounds.png"), dpi=200)
+    fig.savefig(os.path.join(out, "fig_bounds.png"), dpi=300)
     plt.close(fig)
 
 
